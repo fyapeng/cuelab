@@ -10,84 +10,147 @@
   <header class="topbar">
     <div class="brand">
       <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="10" fill="#f6f4ea"/><circle cx="12" cy="12" r="4.2" fill="#1f7f72"/></svg>
-      <b>CueLab</b><span>台球物理实验室</span>
+      <div><b>CueLab</b><span>台球物理实验室</span></div>
     </div>
     <div class="seg" id="modeSeg">
       <button data-mode="practice" class="on">练习</button>
       <button data-mode="match">对局</button>
     </div>
-    <div class="tb-controls">
-      <select id="tableSel" title="球台">
-        <option value="eight">中式八球</option>
-        <option value="snooker">斯诺克</option>
-        <option value="pool">美式九球</option>
-      </select>
-      <select id="layoutSel" title="摆球"></select>
-      <button id="undoBtn" class="ghost" title="Ctrl+Z">撤销</button>
-      <button id="resetBtn" class="ghost">重摆</button>
-    </div>
+    <button class="ghost settings-link" id="settingsLink" type="button">球台设置</button>
   </header>
 
   <main class="app">
     <section class="stage">
+      <header class="stage-head">
+        <div>
+          <h1 id="stageTitle">击球练习</h1>
+          <p id="stageHint">移动鼠标瞄准，按住 Shift 可精调。</p>
+          <p id="compactForecast" hidden></p>
+        </div>
+        <div class="tb-controls">
+          <select id="tableSel" aria-label="球台">
+            <option value="eight">中式八球</option>
+            <option value="snooker">斯诺克</option>
+            <option value="pool">美式九球</option>
+          </select>
+          <select id="layoutSel" aria-label="摆球练习"></select>
+        </div>
+      </header>
       <div class="scoreboard" id="scoreboard" hidden></div>
       <div id="tableWrap">
         <canvas id="table"></canvas>
         <div class="overlay" id="overlay" hidden></div>
       </div>
 
-      <div class="hud" id="hud"></div>
-
       <div class="dock">
         <div class="hp-box">
-          <canvas id="hitpoint"></canvas>
-          <div id="hitInfo" class="hp-label"></div>
+          <canvas id="hitpoint" aria-label="母球击打点，可用旁边的按钮微调"></canvas>
+          <div class="hp-controls">
+            <div class="control-title"><span>击打点</span><button type="button" id="hitCenter" class="text-btn" aria-label="击打点回中">回中</button></div>
+            <div id="hitInfo" class="hp-label"></div>
+            <div class="fine-row" role="group" aria-label="微调击打点">
+              <button type="button" data-adjust="side" data-step="-0.01" aria-label="击打点左移 0.01R">←</button>
+              <button type="button" data-adjust="height" data-step="0.01" aria-label="击打点上移 0.01R">↑</button>
+              <button type="button" data-adjust="height" data-step="-0.01" aria-label="击打点下移 0.01R">↓</button>
+              <button type="button" data-adjust="side" data-step="0.01" aria-label="击打点右移 0.01R">→</button>
+            </div>
+          </div>
         </div>
         <div class="dock-main">
           <div class="power">
             <div class="power-head">
-              <span>力度</span>
+              <label for="power">力度</label>
               <b id="powerOut"></b>
               <em id="powerClass"></em>
             </div>
-            <input type="range" id="power" min="0" max="1000" step="1" />
-            <div class="power-scale"><span>推球</span><span>轻</span><span>中</span><span>重</span><span>开球</span></div>
-            <div class="dim small" id="powerDesc"></div>
+            <div class="range-row">
+              <button type="button" data-adjust="power" data-step="-0.05" aria-label="降低力度 0.05 米每秒">−</button>
+              <input type="range" id="power" min="0" max="1000" step="1" />
+              <button type="button" data-adjust="power" data-step="0.05" aria-label="增加力度 0.05 米每秒">+</button>
+            </div>
           </div>
-          <div class="dock-row">
-            <label class="mini"><span>杆仰角</span><input type="range" id="elev" min="0" max="35" step="0.5" value="0" /><output id="elevOut"></output></label>
-            <div class="aim-box"><span>方向</span><output id="aimOut"></output><button id="aimLock" class="chip-btn"></button></div>
+          <div class="stroke-row">
+            <span>瞄准</span><output id="aimOut"></output>
+            <div class="fine-row">
+              <button type="button" data-adjust="aim" data-step="0.01" aria-label="向左微调 0.01 度">←</button>
+              <button type="button" data-adjust="aim" data-step="-0.01" aria-label="向右微调 0.01 度">→</button>
+              <button type="button" id="aimPrecision" class="chip-btn" aria-pressed="false" title="左右移动鼠标来微调；单击球台锁定。也可以按住 Shift 临时精瞄。">精瞄</button>
+              <button type="button" id="aimLock" class="chip-btn"></button>
+            </div>
           </div>
         </div>
         <div class="dock-actions">
-          <button id="shootBtn" class="primary">击球<small>空格</small></button>
-          <select id="playback" title="回放速度">
-            <option value="0.25">0.25× 慢放</option>
-            <option value="0.5">0.5× 慢放</option>
-            <option value="1" selected>1× 实时</option>
-            <option value="2">2× 快放</option>
-          </select>
+          <button id="shootBtn" class="primary"><span>击球</span><kbd>空格</kbd></button>
+        </div>
+        <div class="dock-footer">
+          <details id="strokeOptions">
+            <summary>更多杆法<span id="strokeBadge" hidden></span></summary>
+            <div class="stroke-extra">
+              <div class="stroke-row">
+                <label for="elev">抬杆尾</label><output id="elevOut" for="elev"></output>
+                <div class="range-row">
+                  <button type="button" data-adjust="elev" data-step="-0.5" aria-label="降低杆尾 0.5 度">−</button>
+                  <input type="range" id="elev" min="0" max="35" step="0.5" value="0" />
+                  <button type="button" data-adjust="elev" data-step="0.5" aria-label="抬高杆尾 0.5 度">+</button>
+                </div>
+                <button type="button" id="elevReset" class="text-btn">杆尾归零</button>
+              </div>
+              <div class="fine-row">
+                <label for="powerRange">力度范围</label>
+                <select id="powerRange">
+                  <option value="normal">常规力度</option>
+                  <option value="break">开球力度</option>
+                </select>
+              </div>
+              <p class="dim small" id="powerDesc"></p>
+            </div>
+          </details>
+          <div class="dock-tools">
+            <select id="playback" aria-label="击球动画速度">
+              <option value="0.25">0.25× 慢放</option>
+              <option value="0.5">0.5× 慢放</option>
+              <option value="1" selected>1× 实时</option>
+              <option value="2">2× 快放</option>
+            </select>
+            <button id="undoBtn" class="ghost" title="Ctrl+Z">撤销</button>
+            <button id="resetBtn" class="ghost">重摆</button>
+          </div>
         </div>
       </div>
-      <div class="statusbar"><span id="status"></span>
-        <span class="legend-inline"><i style="background:#ff9f43"></i>滑动 <i style="background:#4cc9f0"></i>滚动 <i class="ring"></i>假想球 / 停球位置 <i style="background:rgba(120,255,140,.6)"></i>进袋窗口</span>
-      </div>
+      <p class="statusbar" id="status" hidden></p>
     </section>
 
-    <aside class="side">
-      <nav class="tabs" id="tabs">
-        <button data-tab="detail" class="on">详情</button>
+    <aside class="side" aria-label="击球分析与工具">
+      <nav class="tabs" id="tabs" aria-label="分析面板">
+        <button data-tab="detail" class="on">本杆</button>
+        <button data-tab="match" hidden>战况</button>
         <button data-tab="tol">容错</button>
-        <button data-tab="bank">翻袋 / 解球</button>
-        <button data-tab="match">对局</button>
+        <button data-tab="bank">球路</button>
         <button data-tab="settings">设置</button>
       </nav>
 
       <div class="pane" id="tab-detail">
-        <div id="result"></div>
+        <div id="shotOverview" class="shot-overview">
+          <div class="eyebrow" id="shotKicker">击球预演</div>
+          <h2 id="shotTitle"></h2>
+          <p id="shotNote"></p>
+          <button id="tryLine" class="text-btn" type="button" hidden>试这条进袋线 →</button>
+          <div class="overview-stats" id="shotStats"></div>
+        </div>
+        <div class="compare-card" id="compareCard">
+          <div class="compare-head"><h3>落点对照</h3><button class="text-btn" id="compareClear" type="button" hidden>清除</button></div>
+          <p id="compareNote"></p>
+          <button id="compareSave" type="button">固定当前落点为 A</button>
+        </div>
+        <details class="explain physics-details" id="physicsDetails">
+          <summary>展开物理数据</summary>
+          <div id="result"></div>
+          <div class="trajectory-key"><span>滑动</span><span>滚动</span></div>
+        </details>
       </div>
 
       <div class="pane" id="tab-tol" hidden>
+        <h2>出杆容错</h2>
         <div class="row2">
           <label class="inline">出杆稳定性
             <select id="noiseSel"><!-- 由 main.js 按档位生成 --></select>
@@ -106,6 +169,7 @@
       </div>
 
       <div class="pane" id="tab-bank" hidden>
+        <h2>翻袋 / 解球</h2>
         <label class="inline">目标球 <select id="targetSel"></select></label>
         <div class="btn-row">
           <button id="bankBtn">找一库翻袋线路</button>
@@ -120,11 +184,75 @@
       </div>
 
       <div class="pane" id="tab-match" hidden>
+        <div class="eyebrow">对局进行中</div>
+        <h2 id="matchTurn"></h2>
+        <p id="matchTarget" class="dim"></p>
+        <button id="matchConfigBtn" class="ghost" type="button">开局设置</button>
+        <div id="matchLog"></div>
+      </div>
+
+      <div class="pane" id="tab-settings" hidden>
+        <div class="sub">显示</div>
+        <label class="check"><input type="checkbox" id="opt_allPaths" /> 预演所有球的轨迹</label>
+        <label class="check"><input type="checkbox" id="opt_ghost" /> 显示假想球与瞄准线</label>
+        <label class="check"><input type="checkbox" id="opt_window" /> 在容错页显示进袋窗口（绿色区域）</label>
+        <div class="sep"></div>
+        <div class="sub">台呢速度</div>
+        <div class="seg small-seg" id="clothSeg">
+          <button data-cloth="slow">慢台</button>
+          <button data-cloth="std" class="on">标准</button>
+          <button data-cloth="fast">快台</button>
+        </div>
+        <div class="dim small">快台上，同样的初速能滚得更远。对局期间锁定球台参数。</div>
+        <div class="sep"></div>
+        <details class="explain">
+          <summary>高级物理参数</summary>
+          <div id="params"></div>
+        </details>
+        <div class="sep"></div>
+        <div class="sub">操作</div>
+        <ul class="help">
+          <li>移动鼠标瞄准；按住 Shift 左右移动可精瞄，松开后锁定。也可点“精瞄”，把鼠标移回球台，调好后单击球台锁定。方向键和微调按钮仍可用。</li>
+          <li>拖动击打点或按 W/A/S/D 粗调；按住 Shift 拖动可从当前点慢调。也可用方向按钮每次微调 0.01R，双击或点“回中”复位。</li>
+          <li>练习模式下可拖动任意球；双击空白处加球，双击目标球删除。对局中只有自由球时能拖动母球。</li>
+          <li>空格击球，Ctrl+Z 撤销（练习模式）。</li>
+        </ul>
+      </div>
+    </aside>
+  </main>
+
+  <dialog id="matchDialog" aria-labelledby="matchDialogTitle">
+    <div class="dialog-head">
+      <h2 id="matchDialogTitle">开局设置</h2>
+      <form method="dialog"><button class="ghost" aria-label="关闭开局设置">关闭</button></form>
+    </div>
         <div class="form">
-          <label class="inline">对手
+          <p class="dim small" id="matchSetupNote"></p>
+          <label class="inline">球台
+            <select id="matchTableSel">
+              <option value="eight">中式八球</option>
+              <option value="snooker">斯诺克</option>
+            </select>
+          </label>
+          <label class="inline">对手 / 难度
             <select id="oppSel"><!-- 由 main.js 按档位生成 --></select>
           </label>
-          <label class="inline">你的出杆误差
+          <label class="inline" id="styleField"><span id="styleLabel">电脑打法</span>
+            <select id="styleSel" aria-describedby="styleHelp">
+              <option value="balanced">均衡</option>
+              <option value="attack">进攻型</option>
+              <option value="defense">防守型</option>
+            </select>
+          </label>
+          <label class="inline" id="styleBField" hidden>电脑 B 打法
+            <select id="styleBSel">
+              <option value="balanced">均衡</option>
+              <option value="attack">进攻型</option>
+              <option value="defense">防守型</option>
+            </select>
+          </label>
+          <p class="dim small" id="styleHelp">难度影响准度和搜索深度；打法影响什么时候抢攻、什么时候防守。</p>
+          <label class="inline" id="humanNoiseField">玩家出杆误差
             <select id="humanNoiseSel"><!-- 由 main.js 按档位生成 --></select>
           </label>
           <label class="inline">辅助线
@@ -134,43 +262,14 @@
               <option value="none">关闭</option>
             </select>
           </label>
-          <label class="check"><input type="checkbox" id="cpu147" /> 电脑冲击 147（斯诺克：红球后只打黑球，走位以黑球为目标；黑球实在打不了才改打其他彩球）</label>
+          <label class="check" id="cpu147Field" hidden><input type="checkbox" id="cpu147" /> 冲击 147：红球后优先打黑球；有机会冲分时优先于电脑打法。</label>
           <button id="startMatch" class="primary wide">开始对局</button>
         </div>
-        <div id="matchLog"></div>
-        <details class="explain" open>
+        <details class="explain">
           <summary>规则说明</summary>
           <div id="rulesText"></div>
         </details>
-      </div>
-
-      <div class="pane" id="tab-settings" hidden>
-        <div class="sub">显示</div>
-        <label class="check"><input type="checkbox" id="opt_allPaths" /> 显示所有球的轨迹</label>
-        <label class="check"><input type="checkbox" id="opt_ghost" /> 显示假想球与瞄准线</label>
-        <label class="check"><input type="checkbox" id="opt_window" /> 显示进袋窗口（绿色区域）</label>
-        <div class="sep"></div>
-        <div class="sub">台呢速度</div>
-        <div class="seg small-seg" id="clothSeg">
-          <button data-cloth="slow">慢台</button>
-          <button data-cloth="std" class="on">标准</button>
-          <button data-cloth="fast">快台</button>
-        </div>
-        <div class="dim small">决定滚动阻力 μr，也就是同样力度下球能滚多远。可以在真实球台上推一颗球，对照力度条下方的“自由滚动约几个台长”来选。</div>
-        <div class="sep"></div>
-        <div class="sub">物理参数</div>
-        <div id="params"></div>
-        <div class="sep"></div>
-        <div class="sub">操作</div>
-        <ul class="help">
-          <li>移动鼠标瞄准；单击空白处锁定 / 解锁；←/→ 微调 0.05°（Shift 为 0.5°），↑/↓ 调力度。</li>
-          <li>拖动击打点控件或按 W/A/S/D 调整高低杆与左右塞，双击回中。</li>
-          <li>练习模式下可拖动任意球；双击空白处加球，双击目标球删除。对局中只有自由球时能拖动母球。</li>
-          <li>空格击球，Ctrl+Z 撤销（练习模式）。</li>
-        </ul>
-      </div>
-    </aside>
-  </main>
+  </dialog>
   <script type="module" src="src/main.js"></script>
 </body>
 </html>

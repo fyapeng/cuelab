@@ -41,9 +41,9 @@ export function drawTable(ctx, v, t) {
   const s = v.scale;
   // 木边
   const wood = ctx.createLinearGradient(0, 0, 0, v.cssH);
-  wood.addColorStop(0, '#6b3d1c');
-  wood.addColorStop(0.5, '#4a2812');
-  wood.addColorStop(1, '#3a1f0d');
+  wood.addColorStop(0, '#584132');
+  wood.addColorStop(0.5, '#3e2e25');
+  wood.addColorStop(1, '#493329');
   ctx.fillStyle = wood;
   roundRect(ctx, 0, 0, v.cssW, v.cssH, v.rail * s * 0.45);
   ctx.fill();
@@ -226,13 +226,14 @@ export function ghostCircle(ctx, v, t, x, y, color, { width = 1.5, dash = [4, 3]
 
 export function drawLabel(ctx, v, x, y, text, color = '#fff') {
   ctx.save();
-  ctx.font = '12px system-ui, sans-serif';
+  ctx.font = '600 12px system-ui, sans-serif';
   ctx.textAlign = 'left';
   ctx.textBaseline = 'middle';
-  const px = v.X(x), py = v.Y(y);
   const w = ctx.measureText(text).width;
-  ctx.fillStyle = 'rgba(0,0,0,0.55)';
-  roundRect(ctx, px - 3, py - 9, w + 6, 18, 4);
+  const px = Math.max(12, Math.min(v.cssW - w - 12, v.X(x)));
+  const py = Math.max(16, Math.min(v.cssH - 16, v.Y(y)));
+  ctx.fillStyle = 'rgba(15,24,20,0.92)';
+  roundRect(ctx, px - 6, py - 11, w + 12, 22, 5);
   ctx.fill();
   ctx.fillStyle = color;
   ctx.fillText(text, px, py);

@@ -197,6 +197,9 @@ export function collideBalls(a, b, R, m, P) {
 export function collideCushion(b, nx, ny, R, m, P, sinPhi) {
   const vn = -(b.vx * nx + b.vy * ny);
   if (vn <= 0) return null;
+  const inertia = 0.4 * R * R;
+  const incoming = b.vx ** 2 + b.vy ** 2 + inertia * (b.wx ** 2 + b.wy ** 2 + b.wz ** 2);
+  const energyLimit = Math.max(0, incoming - (1 - P.e_cushion ** 2) * vn ** 2);
   const cosPhi = Math.sqrt(1 - sinPhi * sinPhi);
   const rx = -R * cosPhi * nx, ry = -R * cosPhi * ny, rz = R * sinPhi;
   const Jn = (1 + P.e_cushion) * m * vn;
@@ -217,6 +220,15 @@ export function collideCushion(b, nx, ny, R, m, P, sinPhi) {
   b.wx += (ry * Jz - rz * Jy) / I;
   b.wy += (rz * Jx - rx * Jz) / I;
   b.wz += (rx * Jy - ry * Jx) / I;
+  const outgoing = b.vx ** 2 + b.vy ** 2 + inertia * (b.wx ** 2 + b.wy ** 2 + b.wz ** 2);
+  if (outgoing > energyLimit) {
+    const scale = Math.sqrt(energyLimit / outgoing);
+    b.vx *= scale;
+    b.vy *= scale;
+    b.wx *= scale;
+    b.wy *= scale;
+    b.wz *= scale;
+  }
   return { vn };
 }
 

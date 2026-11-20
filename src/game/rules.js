@@ -321,5 +321,6 @@ export function aiContext(g, balls) {
     }
     oppTargets = reds.length ? reds : lowest(-1);
   }
-  return { targets, forbidden, oppTargets, values, next, region: g.ballInHand ?? null, gameKind: g.kind, phase: g.phase ?? null };
+  const snookerOpening = g.kind === 'snooker' && g.shotNo === 0 && g.phase === 'red' && g.ballInHand === 'D';
+  return { targets, forbidden, oppTargets, values, next, region: g.ballInHand ?? null, gameKind: g.kind, phase: g.phase ?? null, snookerOpening };
 }

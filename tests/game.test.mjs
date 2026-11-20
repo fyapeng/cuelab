@@ -7,8 +7,8 @@ import { simulate } from '../src/physics/sim.js';
 import { strike } from '../src/physics/cue.js';
 import { LAYOUTS, poolBall, cueBall, snookerBall, snookerSpots } from '../src/layouts.js';
 import { createGame, evaluateShot, applyOutcome, aiContext, ballOn, inRegion, defaultCueSpot, respotColor } from '../src/game/rules.js';
-import { planShot, cueSpeedFor, bankFrom, kickFrom } from '../src/game/ai.js';
-import { makeRng } from '../src/physics/noise.js';
+import { planShot, cueSpeedFor, bankFrom, kickFrom, directShots } from '../src/game/ai.js';
+import { makeRng, perturbShot } from '../src/physics/noise.js';
 
 const full = (b) => ({ vx: 0, vy: 0, wx: 0, wy: 0, wz: 0, on: true, ...b });
 const t8 = buildTable(TABLES.eight), P8 = DEFAULT_PHYS.eight;
@@ -91,6 +91,66 @@ test('电脑对手：简单直线球能选出进攻并打进', () => {
   assert.equal(plan.kind, 'pot');
   const res = simulate([strike(balls[0], t8, P8, plan.shot).ball, ...balls.slice(1)], t8, P8);
   assert.equal(res.balls[1].on, false, '2 号球应进袋');
+});
+
+test('同难度同球局：进攻型抢攻，防守型选择合法防守', () => {
+  const g = createGame('eight', ['A', 'B']);
+  g.breakShot = false;
+  g.groups = ['solid', 'stripe'];
+  g.ballInHand = null;
+  const balls = [cueBall(0.85, 0.55), poolBall(2, 1.95, 1.0), poolBall(11, 0.8, 0.3), poolBall(8, 1.2, 0.3)].map(full);
+  const context = aiContext(g, balls);
+  const options = {
+    table: t8, phys: P8, balls, ...context, level: 'amateur', noise: NOISE_LEVELS.amateur,
+    nextTargets: (target) => context.next[target] ?? [], inRegion: null, seed: 1,
+  };
+  assert.equal(planShot({ ...options, style: 'attack' }).kind, 'pot');
+  const safe = planShot({ ...options, style: 'defense' });
+  assert.equal(safe.kind, 'safety');
+  const res = simulate([strike(balls[0], t8, P8, safe.shot).ball, ...balls.slice(1)], t8, P8);
+  assert.equal(evaluateShot(g, balls, res, t8).foul, false);
+});
+
+test('斯诺克顶级职业开球：薄蹭边红，母球回开球区，并减少留球机会', () => {
+  const game = createGame('snooker', ['A', 'B']);
+  const balls = LAYOUTS.snooker.full.make(ts).map(full);
+  const [x, y] = defaultCueSpot('D', ts, balls);
+  balls[0] = { ...balls[0], x, y };
+  const ctx = aiContext(game, balls);
+  const noise = NOISE_LEVELS.elite;
+  const inD = (cx, cy) => inRegion('D', ts, cx, cy);
+  assert.equal(ctx.snookerOpening, true);
+  const plan = planShot({
+    ...ctx, table: ts, phys: PS, balls, inRegion: inD, noise, level: 'elite', style: 'attack',
+    prefer147: true, nextTargets: (target) => ctx.next[target] ?? [], seed: 13,
+  });
+  assert.equal(plan.kind, 'snooker-opening');
+  assert.ok(inD(...plan.cue), '母球应摆在 D 区内');
+  const [cx, cy] = plan.cue;
+  const cue = { ...balls[0], x: cx, y: cy };
+  const run = (shot) => simulate([strike(cue, ts, PS, shot).ball, ...balls.slice(1)], ts, PS, { record: false });
+  const res = run(plan.shot);
+  const hit = balls[res.firstHit.obj];
+  assert.equal(hit.sk, 'red');
+  assert.ok(res.firstHit.cut > 45, '应薄蹭边红球');
+  assert.ok(Math.abs(hit.y - ts.W / 2) > 3 * ts.R, '应先碰红球堆外侧');
+  const { baulk } = snookerSpots(ts);
+  assert.ok(res.balls[0].x <= baulk, '无出杆误差时应回到开球线后');
+  const rng = makeRng(9907);
+  let returns = 0, clearReplies = 0;
+  for (let trial = 0; trial < 24; trial++) {
+    const result = run(perturbShot(plan.shot, noise, ts.R, rng));
+    const white = result.balls[0];
+    assert.equal(evaluateShot(game, balls, result, ts).foul, false);
+    if (white.x <= baulk) returns++;
+    const replies = directShots(ts, result.balls, white.x, white.y, ctx.targets);
+    if ((replies[0]?.ease ?? 0) > 0.15) clearReplies++;
+  }
+  assert.ok(returns >= 12, `有出杆误差时至少半数回到开球线后，实际 ${returns}/24`);
+  assert.ok(clearReplies <= 2, `不应频繁留下易进红球，实际 ${clearReplies}/24`);
+  applyOutcome(game, evaluateShot(game, balls, res, ts));
+  game.ballInHand = 'D';
+  assert.equal(aiContext(game, res.balls).snookerOpening, false, '之后的 D 区自由球不套用开球策略');
 });
 
 test('电脑对手：中八开球后连续对打若干杆，规则流程不出错', () => {

@@ -12,6 +12,7 @@ import { simulate } from '../physics/sim.js';
 import { strike } from '../physics/cue.js';
 import { perturbShot, makeRng } from '../physics/noise.js';
 import { bankCandidates, kickCandidates, solveCandidate } from '../physics/solver.js';
+import { snookerSpots } from '../layouts.js';
 
 export function cueSpeedFor(ballSpeed, table, P) {
   return (ballSpeed * (1 + table.m / P.cueMass)) / (1 + P.tipE);
@@ -91,6 +92,11 @@ export const AI_LEVELS = {
   elite: { cands: 9, K: 18, side: true, refine: true, attack: 0.5, safetyAims: 9, bank: true },
 };
 const cfgOf = (ctx) => AI_LEVELS[ctx.level] ?? AI_LEVELS.pro;
+export const AI_STYLES = {
+  balanced: { name: '均衡', attackOffset: 0, safetyLimit: 0.6, bank: true },
+  attack: { name: '进攻型', attackOffset: -0.18, safetyLimit: 0.35, bank: true },
+  defense: { name: '防守型', attackOffset: 0.45, safetyLimit: 0.9, bank: false },
+};
 
 // 力度（母球初速 m/s）× 高低杆 × 左右塞（单位 R）。前 10 组是原来的高低杆组合，后面加入左右塞。
 const VARIANTS = [
@@ -244,7 +250,7 @@ function safetyFrom(ctx, balls) {
         if (ctx.forbidden.some((f) => !res.balls[f].on)) continue;
         const anyPot = res.balls.some((b, k) => k > 0 && !b.on);
         const rail = res.events.some((e) => e.t >= res.firstHit.t && e.type === 'cushion');
-        if (!rail && !anyPot) continue;
+        if (ctx.gameKind !== 'snooker' && !rail && !anyPot) continue;
         const opp = ctx.oppTargets.filter((k) => res.balls[k].on);
         const oppEase = positionValue(table, res.balls, opp, ctx.values);
         const score = -oppEase + (anyPot ? 0.3 : 0);
@@ -334,7 +340,7 @@ export function kickFrom(ctx, balls) {
         if (ctx.forbidden.some((f) => !res.balls[f].on)) continue;
         const anyPot = res.balls.some((b, k) => k > 0 && !b.on);
         const rail = res.events.some((e) => e.t > res.firstHit.t && e.type === 'cushion');
-        if (!rail && !anyPot) continue;
+        if (ctx.gameKind !== 'snooker' && !rail && !anyPot) continue;
         const opp = ctx.oppTargets.filter((k) => res.balls[k].on);
         const oppEase = positionValue(table, res.balls, opp, ctx.values);
         // 容错越宽越好：窗口每宽 1° 相当于对手难度降低 0.3
@@ -388,21 +394,98 @@ function handPositions(ctx, balls) {
   return picked;
 }
 
+function openingLeaveCost(ctx, balls, res, baulk) {
+  const { table, targets, forbidden } = ctx;
+  const cue = res.balls[0];
+  if (!cue.on || !targets.includes(res.firstHit?.obj) || forbidden.some((index) => !res.balls[index].on)) return Infinity;
+  const loose = targets.reduce((count, index) => {
+    const red = res.balls[index], start = balls[index];
+    if (!red.on) return count + 2;
+    return count + Number(Math.hypot(red.x - start.x, red.y - start.y) > 0.18);
+  }, 0);
+  const replies = directShots(table, res.balls, cue.x, cue.y, targets);
+  const bestReply = replies[0]?.ease ?? 0;
+  const potRisk = 12 * bestReply + 4 * (replies[1]?.ease ?? 0) + 2 * Number(bestReply > 0.15);
+  return 1.3 * (cue.x - table.R) / baulk + (cue.x > baulk ? 1 : 0) + potRisk + 0.25 * loose;
+}
+
+function snookerOpeningFrom(ctx) {
+  const { table, phys, balls, targets } = ctx;
+  if (!ctx.inRegion || targets.length < 2) return null;
+  const { baulk } = snookerSpots(table);
+  const reds = targets.slice().sort((a, b) => balls[a].y - balls[b].y);
+  const startSide = balls[0].y < table.W / 2 ? -1 : 1;
+  const clothScale = Math.sqrt(phys.mu_r / 0.007);
+  const speeds = [2, 2.2, 2.45, 2.65, 2.85, 3.2].map((speed) => speed * clothScale).filter((speed) => speed <= 4.2);
+  const candidates = [];
+  for (const side of [startSide, -startSide]) {
+    const redIndex = side < 0 ? reds[0] : reds.at(-1);
+    const red = balls[redIndex];
+    for (const offset of [0.105, 0.20]) {
+      const x = baulk - 0.025, y = table.W / 2 + side * offset;
+      if (!ctx.inRegion(x, y) || balls.slice(1).some((ball) => ball.on && Math.hypot(ball.x - x, ball.y - y) < 2 * table.R)) continue;
+      const cue = { ...balls[0], x, y };
+      const setup = [cue, ...balls.slice(1)];
+      const base = Math.atan2(red.y - y, red.x - x);
+      const dist = Math.hypot(red.y - y, red.x - x);
+      for (const cutOffset of [0.78, 0.88, 0.95, 0.98]) {
+        const aim = base + side * Math.asin(cutOffset * 2 * table.R / dist);
+        for (const spin of [0, 0.16 * side, -0.16 * side]) {
+          for (const speed of speeds) {
+            const shot = { aim, speed: cueSpeedFor(speed, table, phys), side: spin, height: 0, elev: 0 };
+            shot.aim -= strike(cue, table, phys, shot).info.squirtDeg * DEG;
+            const res = run(table, phys, setup, shot);
+            if (res.firstHit?.obj !== redIndex) continue;
+            const cost = openingLeaveCost(ctx, setup, res, baulk);
+            if (Number.isFinite(cost)) candidates.push({ shot, ballSpeed: speed, cue: [x, y], setup, cost });
+          }
+        }
+      }
+    }
+    if (candidates.length) break;
+  }
+  const scoreTrials = (candidate, count, seed) => {
+    const rng = makeRng(seed);
+    for (let trial = 0; trial < count; trial++) {
+      const shot = perturbShot(candidate.shot, ctx.noise, table.R, rng);
+      const cost = openingLeaveCost(ctx, candidate.setup, run(table, phys, candidate.setup, shot), baulk);
+      candidate.trials.push(Number.isFinite(cost) ? cost : 20);
+    }
+    const average = candidate.trials.reduce((sum, cost) => sum + cost, 0) / candidate.trials.length;
+    candidate.risk = average + 0.2 * Math.max(...candidate.trials) + 0.35 * candidate.cost;
+  };
+  const shortlist = candidates.sort((a, b) => a.cost - b.cost).slice(0, 18);
+  for (const candidate of shortlist) {
+    candidate.trials = [];
+    scoreTrials(candidate, 4, 721);
+  }
+  const finalists = shortlist.sort((a, b) => a.risk - b.risk).slice(0, 5);
+  for (const candidate of finalists) scoreTrials(candidate, Math.max(6, cfgOf(ctx).K - 4), 1753);
+  finalists.sort((a, b) => a.risk - b.risk);
+  if (!finalists.length) return null;
+  const { shot, ballSpeed, cue } = finalists[0];
+  return { kind: 'snooker-opening', shot, ballSpeed, cue };
+}
+
 /**
  * ctx: { table, phys, balls, targets, forbidden, oppTargets, values, noise,
  *        nextTargets(t) → 打进 t 之后下一杆的目标球, inRegion(x,y) | null（非自由球时为 null）, seed }
  */
 export function planShot(ctx) {
+  if (ctx.snookerOpening) {
+    const opening = snookerOpeningFrom(ctx);
+    if (opening) return opening;
+  }
   if (ctx.prefer147 && ctx.gameKind === 'snooker') {
     const black = ctx.balls.findIndex((b, i) => i > 0 && b.sk === 'black' && b.on !== false);
     if (black > 0 && ctx.phase === 'red') {
       // 冲击 147：打红球时走位只以黑球为目标
-      return planCore({ ...ctx, nextTargets: () => [black] });
+      return planCore({ ...ctx, style: 'balanced', nextTargets: () => [black] });
     }
     if (black > 0 && ctx.phase === 'color' && ctx.targets.includes(black)) {
       // 红球之后只打黑球；其他彩球进袋算犯规，所以一并列为禁止
       const others = ctx.targets.filter((i) => i !== black);
-      const plan = planCore({ ...ctx, targets: [black], forbidden: [...ctx.forbidden, ...others] });
+      const plan = planCore({ ...ctx, style: 'balanced', attackThreshold: 0.25, targets: [black], forbidden: [...ctx.forbidden, ...others] });
       if ((plan.kind === 'pot' || plan.kind === 'bank') && (plan.p ?? 0) >= 0.25) return { ...plan, for147: true };
       // 黑球打不了：147 已经没有机会，回到正常选球
     }
@@ -413,10 +496,13 @@ export function planShot(ctx) {
 function planCore(ctx) {
   const rng = makeRng(ctx.seed ?? 7);
   const cfg = cfgOf(ctx);
+  const style = AI_STYLES[ctx.style] ?? AI_STYLES.balanced;
+  const attackThreshold = ctx.attackThreshold ?? Math.max(1 / cfg.K, cfg.attack + style.attackOffset);
   let balls = ctx.balls;
   let best = null;
   if (ctx.inRegion) {
-    for (const p of handPositions(ctx, balls)) {
+    const positions = handPositions(ctx, balls);
+    for (const p of positions) {
       const bs = balls.map((b, i) => (i === 0 ? { ...b, x: p.x, y: p.y } : b));
       const plan = planFrom(ctx, bs, rng, { refine: false, nCands: Math.min(5, cfg.cands) });
       if (plan && (!best || plan.score > best.score)) best = { ...plan, cue: [p.x, p.y], bs };
@@ -428,24 +514,23 @@ function planCore(ctx) {
     }
     if (!best) {
       // 没有好的进攻位置：放在区域内一个合法位置打防守
-      const c = handPositions({ ...ctx, targets: ctx.targets }, balls)[0];
+      const c = positions[0];
       if (c) balls = balls.map((b, i) => (i === 0 ? { ...b, x: c.x, y: c.y } : b));
-      const s = safetyFrom(ctx, balls) ?? kickFrom(ctx, balls);
-      if (s) return { kind: 'safety', ...s, cue: [balls[0].x, balls[0].y] };
-    } else if (best.p >= cfg.attack) return { kind: 'pot', ...best };
+    } else if (best.p >= attackThreshold) return { kind: 'pot', ...best };
     else balls = balls.map((b, i) => (i === 0 ? { ...b, x: best.cue[0], y: best.cue[1] } : b));
   } else {
     best = planFrom(ctx, balls, rng);
-    if (best && best.p >= cfg.attack) return { kind: 'pot', ...best };
+    if (best && best.p >= attackThreshold) return { kind: 'pot', ...best };
     // 直接进攻把握不够：看看一库翻袋
-    const bank = cfg.bank ? bankFrom(ctx, balls, rng) : null;
+    const bank = cfg.bank && style.bank ? bankFrom(ctx, balls, rng) : null;
     if (bank && (!best || bank.score > best.score)) best = bank;
-    if (best && best.p >= cfg.attack) return { kind: 'pot', ...best };
+    if (best && best.p >= attackThreshold) return { kind: 'pot', ...best };
   }
   // 防守；直线碰不到目标球（被做斯诺克）时一库解球
   const safe = safetyFrom(ctx, balls) ?? kickFrom(ctx, balls);
   // 进攻把握不够时，防守能让对手只剩中等以下难度的球就打防守；否则硬打
-  if (safe && (!best || best.p < 0.15 || safe.oppEase < 0.6)) return { kind: 'safety', ...safe, cue: best?.cue };
+  const cue = ctx.inRegion ? [balls[0].x, balls[0].y] : undefined;
+  if (safe && (!best || best.p < 0.15 || safe.oppEase < style.safetyLimit)) return { kind: 'safety', ...safe, cue };
   if (best) return { kind: 'pot', ...best };
   // 兜底：全球对准最近的目标球
   const c = balls[0];
@@ -453,5 +538,5 @@ function planCore(ctx) {
     .map((i) => ({ i, d: Math.hypot(balls[i].x - c.x, balls[i].y - c.y) }))
     .sort((a, b) => a.d - b.d)[0];
   const aim = t ? Math.atan2(balls[t.i].y - c.y, balls[t.i].x - c.x) : 0;
-  return { kind: 'fallback', shot: { aim, speed: cueSpeedFor(1.5, ctx.table, ctx.phys), side: 0, height: 0, elev: 0 }, ballSpeed: 1.5 };
+  return { kind: 'fallback', shot: { aim, speed: cueSpeedFor(1.5, ctx.table, ctx.phys), side: 0, height: 0, elev: 0 }, ballSpeed: 1.5, cue };
 }

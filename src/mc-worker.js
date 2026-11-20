@@ -37,21 +37,23 @@ function runAI(job) {
     values: job.values,
     noise: NOISE_LEVELS[job.level],
     level: job.level,
+    style: job.style,
     nextTargets: (t) => job.next[t] ?? [],
     inRegion: job.region ? (x, y) => inRegion(job.region, table, x, y) : null,
     gameKind: job.gameKind,
     phase: job.phase,
+    snookerOpening: job.snookerOpening,
     prefer147: job.prefer147,
     seed: job.seed,
   });
   self.postMessage({ kind: 'ai', id: job.id, plan, ms: performance.now() - t0 });
 }
 
-function targetTrack(job, table, aim) {
+function targetTrack(job, table, aim, record) {
   const { ball } = strike(job.balls[0], table, job.phys, { ...job.shot, aim });
-  const r = simulate([ball, ...job.balls.slice(1)], table, job.phys, { record: true, stopIndex: job.targetIndex, maxTime: 20 });
-  const tr = r.tracks[job.targetIndex];
-  return { x: tr.x, y: tr.y };
+  const r = simulate([ball, ...job.balls.slice(1)], table, job.phys, { record, stopIndex: job.targetIndex, maxTime: 20 });
+  const tr = record ? r.tracks[job.targetIndex] : null;
+  return { x: tr?.x, y: tr?.y, pocket: r.balls[job.targetIndex].pocket };
 }
 
 function runMC(job) {
@@ -64,8 +66,12 @@ function runMC(job) {
     if (ti > 0) {
       win = potWindow(job.balls, table, job.phys, job.shot, ti, job.pocket, job.contactDist);
       if (win.found) {
-        win.loTrack = targetTrack(job, table, win.loAim);
-        win.hiTrack = targetTrack(job, table, win.hiAim);
+        const nearAim = win.lo > 0 ? win.loAim : win.hi < 0 ? win.hiAim : job.shot.aim;
+        if (job.windowTracks) {
+          win.loTrack = targetTrack(job, table, win.loAim, true);
+          win.hiTrack = targetTrack(job, table, win.hiAim, true);
+        }
+        win.pocket = job.pocket >= 0 ? job.pocket : targetTrack(job, table, nearAim, false).pocket;
       }
     }
     if (job.id !== latest.mc) return;

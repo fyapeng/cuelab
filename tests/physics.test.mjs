@@ -3,7 +3,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { TABLES, DEFAULT_PHYS, G } from '../src/physics/presets.js';
 import { buildTable } from '../src/physics/table.js';
-import { simulate, advanceBall, ballMode, MODE } from '../src/physics/sim.js';
+import { simulate, advanceBall, ballMode, collideCushion, MODE } from '../src/physics/sim.js';
 import { strike } from '../src/physics/cue.js';
 
 const table = buildTable(TABLES.pool);
@@ -88,6 +88,17 @@ test('垂直撞库：反弹速度约为 e·v', () => {
   const vy = res.balls[0].vy;
   assert.ok(vy < 0, '已反弹');
   near(-vy, P.e_cushion * 1.0, 0.05, '反弹速度');
+});
+
+test('高速撞库：平动和旋转的总动能下降，不凭空增加旋转能量', () => {
+  const energy = (state) => state.vx ** 2 + state.vy ** 2 + 0.4 * R ** 2 * (state.wx ** 2 + state.wy ** 2 + state.wz ** 2);
+  for (const spin of [-1, 0, 1]) {
+    const state = ball('cue', R, 0.6, { vx: -9, vy: 1, wy: spin * 9 / R });
+    const before = energy(state);
+    collideCushion(state, 1, 0, R, table.m, base, table.sinPhi);
+    assert.ok(state.vx > 0, '应反弹');
+    assert.ok(energy(state) < before, '碰撞后总动能应下降');
+  }
 });
 
 test('直线送球进角袋；瞄准偏 2° 则不进', () => {
