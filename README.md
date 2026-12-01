@@ -19,7 +19,7 @@ node serve.mjs        # 打开 http://localhost:5173/
 npm test              # 物理规律测试
 ```
 
-线上地址：https://fyapeng.com/cuelab/ 。推送到 `main` 后由 GitHub Actions（`.github/workflows/pages.yml`）跑测试、用 `tools/stamp.mjs` 给所有资源地址加上提交号作为版本号，再发布到 GitHub Pages。加版本号是因为站点文件会被浏览器缓存数小时，不加的话新旧文件可能混用（例如新的页面配上旧的脚本，导致下拉框为空）。源码里不带版本号，本地运行不受影响。
+线上地址：https://cuelab.fyapeng.com/ 。推送到 `main` 后由 GitHub Actions（`.github/workflows/pages.yml`）跑测试、用 `tools/stamp.mjs` 给所有资源地址加上提交号作为版本号，再发布到 GitHub Pages。加版本号是因为站点文件会被浏览器缓存数小时，不加的话新旧文件可能混用（例如新的页面配上旧的脚本，导致下拉框为空）。源码里不带版本号，本地运行不受影响。
 
 ## 操作
 
