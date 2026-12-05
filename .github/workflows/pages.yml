@@ -31,7 +31,7 @@ jobs:
       - name: 组装站点并加版本号
         run: |
           mkdir -p _site
-          cp -r index.html src _site/
+          cp -r index.html src brand favicon.ico site.webmanifest robots.txt sitemap.xml _site/
           node tools/stamp.mjs "${GITHUB_SHA::8}" _site
       - uses: actions/configure-pages@v5
       - uses: actions/upload-pages-artifact@v3

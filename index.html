@@ -3,14 +3,41 @@
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
-  <title>CueLab 台球物理实验室</title>
+  <title>台球物理实验室 · Sencium CueLab</title>
+  <meta name="description" content="基于刚体碰撞与台呢摩擦模拟的网页台球物理实验室，实时预测母球走位、加塞偏转、出杆容错与翻袋解球线路。" />
+  <meta property="og:site_name" content="申椿 Sencium" />
+  <meta property="og:title" content="台球物理实验室 · Sencium CueLab" />
+  <meta property="og:description" content="基于刚体碰撞与台呢摩擦模拟的网页台球物理实验室，实时预测母球走位、加塞偏转、出杆容错与翻袋解球线路。" />
+  <meta property="og:type" content="website" />
+  <meta property="og:url" content="https://cuelab.sencium.org/" />
+  <meta property="og:image" content="https://cuelab.sencium.org/brand/icon-512.png" />
+  <meta name="theme-color" content="#101614" />
+  <link rel="canonical" href="https://cuelab.sencium.org/" />
+  <link rel="icon" href="/favicon.ico" sizes="any" />
+  <link rel="icon" type="image/svg+xml" href="/brand/favicon.svg" />
+  <link rel="icon" type="image/png" sizes="48x48" href="/brand/favicon-48x48.png" />
+  <link rel="apple-touch-icon" sizes="180x180" href="/brand/apple-touch-icon.png" />
+  <link rel="manifest" href="/site.webmanifest" />
   <link rel="stylesheet" href="src/style.css" />
+  <script type="application/ld+json">
+    {
+      "@context": "https://schema.org",
+      "@type": "WebApplication",
+      "name": "台球物理实验室 · Sencium CueLab",
+      "url": "https://cuelab.sencium.org/",
+      "description": "基于刚体碰撞与台呢摩擦模拟的网页台球物理实验室，实时预测母球走位、加塞偏转、出杆容错与翻袋解球线路。",
+      "applicationCategory": "SimulationApplication",
+      "operatingSystem": "Web",
+      "inLanguage": "zh-CN",
+      "publisher": { "@id": "https://sencium.org/#organization" }
+    }
+  </script>
 </head>
 <body>
   <header class="topbar">
     <div class="brand">
       <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="10" fill="#f6f4ea"/><circle cx="12" cy="12" r="4.2" fill="#1f7f72"/></svg>
-      <div><b>CueLab</b><span>台球物理实验室</span></div>
+      <div><b>CueLab</b><span>台球物理实验室 · <a class="brand-home" href="https://sencium.org/" target="_blank" rel="noopener noreferrer">申椿 Sencium</a></span></div>
     </div>
     <div class="seg" id="modeSeg">
       <button data-mode="practice" class="on">练习</button>
