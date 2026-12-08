@@ -1,4 +1,4 @@
-# 推送到 main 后：跑测试 → 给资源地址加版本号 → 发布到 GitHub Pages
+# 推送到 main 后：安装依赖 → 跑测试 → Vite 构建 → 发布到 GitHub Pages
 name: Deploy Pages
 
 on:
@@ -23,16 +23,19 @@ jobs:
       url: ${{ steps.deployment.outputs.page_url }}
     steps:
       - uses: actions/checkout@v4
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 10
       - uses: actions/setup-node@v4
         with:
           node-version: 22
+          cache: pnpm
+      - name: 安装依赖
+        run: pnpm install --frozen-lockfile
       - name: 测试
-        run: node --test tests/physics.test.mjs tests/game.test.mjs
-      - name: 组装站点并加版本号
-        run: |
-          mkdir -p _site
-          cp -r index.html src brand favicon.ico site.webmanifest robots.txt sitemap.xml _site/
-          node tools/stamp.mjs "${GITHUB_SHA::8}" _site
+        run: pnpm test
+      - name: 构建站点
+        run: pnpm build
       - uses: actions/configure-pages@v5
       - uses: actions/upload-pages-artifact@v3
         with:

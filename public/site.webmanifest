@@ -1,0 +1,20 @@
+{
+  "name": "台球物理实验室 · Sencium CueLab",
+  "short_name": "CueLab",
+  "start_url": "/",
+  "display": "standalone",
+  "background_color": "#101614",
+  "theme_color": "#101614",
+  "icons": [
+    {
+      "src": "/brand/icon-192.png",
+      "sizes": "192x192",
+      "type": "image/png"
+    },
+    {
+      "src": "/brand/icon-512.png",
+      "sizes": "512x512",
+      "type": "image/png"
+    }
+  ]
+}

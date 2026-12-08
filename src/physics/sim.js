@@ -193,16 +193,128 @@ export function collideBalls(a, b, R, m, P) {
   return { vn, Jn, nx, ny };
 }
 
-/** 球-库碰撞：接触点高于球心（sinφ），法向恢复 + 接触点库仑摩擦。n 指向台内。 */
-export function collideCushion(b, nx, ny, R, m, P, sinPhi) {
+function findContactCluster(bs, bi, bj, thresh2) {
+  const n = bs.length;
+  const inCluster = new Uint8Array(n);
+  const cluster = [bi, bj];
+  inCluster[bi] = 1;
+  inCluster[bj] = 1;
+  for (let head = 0; head < cluster.length; head++) {
+    const u = cluster[head];
+    const bu = bs[u];
+    for (let v = 0; v < n; v++) {
+      if (inCluster[v] || !bs[v].on) continue;
+      const dx = bs[v].x - bu.x, dy = bs[v].y - bu.y;
+      if (dx * dx + dy * dy <= thresh2) {
+        inCluster[v] = 1;
+        cluster.push(v);
+      }
+    }
+  }
+  return cluster;
+}
+
+/** 紧贴球堆赫兹弹性接触传播求解（用于 3 颗及以上接触簇的同时碰撞） */
+export function collideClusterHertz(bs, cluster, bi, bj, R, m, P, table) {
+  const dx0 = bs[bj].x - bs[bi].x, dy0 = bs[bj].y - bs[bi].y;
+  const d0 = Math.hypot(dx0, dy0) || 1;
+  const nx0 = dx0 / d0, ny0 = dy0 / d0;
+  const vn0 = (bs[bi].vx - bs[bj].vx) * nx0 + (bs[bi].vy - bs[bj].vy) * ny0;
+  if (vn0 <= 0) return null;
+
+  const K = cluster.length;
+  const x = new Float64Array(K), y = new Float64Array(K);
+  const vx = new Float64Array(K), vy = new Float64Array(K);
+  const ax = new Float64Array(K), ay = new Float64Array(K);
+  for (let i = 0; i < K; i++) {
+    const b = bs[cluster[i]];
+    x[i] = b.x; y[i] = b.y; vx[i] = b.vx; vy[i] = b.vy;
+  }
+
+  const kh = 2.8e8;
+  const alpha = ((1 - P.e_ball) / Math.max(0.5, vn0)) * 1.1;
+  const dt = 4e-6;
+  const D = 2 * R;
+  const D2 = D * D;
+
+  const computeAcc = () => {
+    ax.fill(0); ay.fill(0);
+    let anyOverlap = false;
+    for (let i = 0; i < K; i++) {
+      for (let j = i + 1; j < K; j++) {
+        const dx = x[j] - x[i], dy = y[j] - y[i];
+        const d2 = dx * dx + dy * dy;
+        if (d2 >= D2) continue;
+        anyOverlap = true;
+        const d = Math.sqrt(d2) || 1e-12;
+        const pen = D - d;
+        const nx = dx / d, ny = dy / d;
+        const vn = (vx[i] - vx[j]) * nx + (vy[i] - vy[j]) * ny;
+        const fn = Math.max(0, kh * pen * Math.sqrt(pen) * (1 + 1.5 * alpha * vn));
+        const fx = (fn / m) * nx, fy = (fn / m) * ny;
+        ax[i] -= fx; ay[i] -= fy;
+        ax[j] += fx; ay[j] += fy;
+      }
+    }
+    return anyOverlap;
+  };
+
+  let keBefore = 0;
+  for (let i = 0; i < K; i++) keBefore += vx[i] * vx[i] + vy[i] * vy[i];
+  computeAcc();
+  let hadOverlap = false;
+  let quiet = 0;
+  for (let step = 0; step < 300; step++) {
+    for (let i = 0; i < K; i++) {
+      vx[i] += 0.5 * ax[i] * dt;
+      vy[i] += 0.5 * ay[i] * dt;
+      x[i] += vx[i] * dt;
+      y[i] += vy[i] * dt;
+    }
+    const overlap = computeAcc();
+    for (let i = 0; i < K; i++) {
+      vx[i] += 0.5 * ax[i] * dt;
+      vy[i] += 0.5 * ay[i] * dt;
+    }
+    if (overlap) {
+      hadOverlap = true;
+      quiet = 0;
+    } else if (hadOverlap && ++quiet >= 6) {
+      break;
+    }
+  }
+
+  let keAfter = 0;
+  for (let i = 0; i < K; i++) keAfter += vx[i] * vx[i] + vy[i] * vy[i];
+  if (keAfter > keBefore && keAfter > 1e-12) {
+    const scale = Math.sqrt((keBefore * P.e_ball * P.e_ball) / keAfter);
+    for (let i = 0; i < K; i++) { vx[i] *= scale; vy[i] *= scale; }
+  }
+
+  const minX = R + 1e-6, maxX = table.L - R - 1e-6;
+  const minY = R + 1e-6, maxY = table.W - R - 1e-6;
+  for (let i = 0; i < K; i++) {
+    const b = bs[cluster[i]];
+    b.x = Math.min(maxX, Math.max(minX, x[i]));
+    b.y = Math.min(maxY, Math.max(minY, y[i]));
+    b.vx = vx[i];
+    b.vy = vy[i];
+  }
+  return { vn: vn0, Jn: m * vn0, cluster };
+}
+
+/** 球-库碰撞：接触点高于球心（sinφ），法向恢复（高速随粘弹压缩衰减）+ 接触点库仑摩擦。n 指向台内。 */
+export function collideCushion(b, nx, ny, R, m, P, sinPhi, isJaw = false) {
   const vn = -(b.vx * nx + b.vy * ny);
   if (vn <= 0) return null;
+  const speedFactor = vn <= 1.5 ? 1 : Math.max(0.7, 1 - 0.055 * (vn - 1.5));
+  const eEff = P.e_cushion * speedFactor * (isJaw ? 0.9 : 1);
   const inertia = 0.4 * R * R;
   const incoming = b.vx ** 2 + b.vy ** 2 + inertia * (b.wx ** 2 + b.wy ** 2 + b.wz ** 2);
-  const energyLimit = Math.max(0, incoming - (1 - P.e_cushion ** 2) * vn ** 2);
+  const energyLimit = Math.max(0, incoming - (1 - eEff ** 2) * vn ** 2);
   const cosPhi = Math.sqrt(1 - sinPhi * sinPhi);
   const rx = -R * cosPhi * nx, ry = -R * cosPhi * ny, rz = R * sinPhi;
-  const Jn = (1 + P.e_cushion) * m * vn;
+  const Jn = (1 + eEff) * m * vn;
   const cx = b.vx + (b.wy * rz - b.wz * ry);
   const cy = b.vy + (b.wz * rx - b.wx * rz);
   const cz = b.wx * ry - b.wy * rx;
@@ -278,19 +390,22 @@ export function simulate(ballsIn, table, P, opts = {}) {
   let done = false;
   let cueCush = 0, cueFirstSeg = -1;
   const R2 = 4 * R * R;
+  const clusterThresh2 = (2 * R + 0.0005) ** 2;
   const bs = ballsIn.map((b) => ({ ...b }));
   const n = bs.length;
   const segs = table.segments;
   const events = [];
   const tracks = record
-    ? bs.map((b) => ({ id: b.id, t: [0], x: [b.x], y: [b.y], m: [b.on ? ballMode(b, R) : 0] }))
+    ? bs.map((b) => ({ id: b.id, t: [0], x: [b.x], y: [b.y], wx: [b.wx], wy: [b.wy], wz: [b.wz], m: [b.on ? ballMode(b, R) : 0] }))
     : null;
   const moving = new Uint8Array(n);
 
   const rec = (i, t) => {
     if (!record) return;
     const tr = tracks[i], b = bs[i];
-    tr.t.push(t); tr.x.push(b.x); tr.y.push(b.y); tr.m.push(b.on ? ballMode(b, R) : 0);
+    tr.t.push(t); tr.x.push(b.x); tr.y.push(b.y);
+    tr.wx.push(b.wx); tr.wy.push(b.wy); tr.wz.push(b.wz);
+    tr.m.push(b.on ? ballMode(b, R) : 0);
   };
 
   let firstHit = null;
@@ -354,10 +469,23 @@ export function simulate(ballsIn, table, P, opts = {}) {
       if (type === 1) {
         const a = bs[bi], b = bs[bj];
         const preAx = a.vx, preAy = a.vy, preBx = b.vx, preBy = b.vy;
-        const r = collideBalls(a, b, R, m, P);
+        const dx0 = b.x - a.x, dy0 = b.y - a.y;
+        const d0 = Math.hypot(dx0, dy0) || 1;
+        const vn0 = ((a.vx - b.vx) * dx0 + (a.vy - b.vy) * dy0) / d0;
+        const cluster = vn0 >= 2.2 ? findContactCluster(bs, bi, bj, clusterThresh2) : null;
+        const r = cluster && cluster.length >= 3
+          ? collideClusterHertz(bs, cluster, bi, bj, R, m, P, table)
+          : collideBalls(a, b, R, m, P);
         if (r) {
-          moving[bi] = moving[bj] = 1;
-          if (bi === stopIndex || bj === stopIndex) stopMoved = true;
+          if (r.cluster) {
+            for (const idx of r.cluster) {
+              moving[idx] = 1;
+              if (idx === stopIndex) stopMoved = true;
+            }
+          } else {
+            moving[bi] = moving[bj] = 1;
+            if (bi === stopIndex || bj === stopIndex) stopMoved = true;
+          }
           events.push({ t, type: 'ball', i: bi, j: bj, x: (a.x + b.x) / 2, y: (a.y + b.y) / 2, speed: r.vn });
           if (cueRollWatch && (bi === cueIndex || bj === cueIndex)) cueRollWatch = false;
           if (!firstHit && (bi === cueIndex || bj === cueIndex)) {
@@ -385,11 +513,15 @@ export function simulate(ballsIn, table, P, opts = {}) {
             if (ballMode(cue, R) === MODE.SLIDING) cueRollWatch = true;
             else firstHit.finalDeflect = firstHit.instDeflect;
           }
-          rec(bi, t); rec(bj, t);
+          if (r.cluster) {
+            for (const idx of r.cluster) rec(idx, t);
+          } else {
+            rec(bi, t); rec(bj, t);
+          }
         }
       } else if (type === 2) {
         const b = bs[bi];
-        const r = collideCushion(b, hnx, hny, R, m, P, table.sinPhi);
+        const r = collideCushion(b, hnx, hny, R, m, P, table.sinPhi, segs[bj].kind === 'jaw');
         if (r) {
           events.push({ t, type: segs[bj].kind === 'jaw' ? 'jaw' : 'cushion', i: bi, seg: bj, x: b.x, y: b.y, speed: r.vn });
           if (bi === cueIndex && !firstHit && segs[bj].kind === 'rail') {
@@ -408,10 +540,11 @@ export function simulate(ballsIn, table, P, opts = {}) {
         const k = checkPocket(b, table);
         if (k >= 0) {
           rec(i, t);
+          const pvx = b.vx, pvy = b.vy;
           b.on = false;
           b.pocket = k;
           b.vx = b.vy = b.wx = b.wy = b.wz = 0;
-          events.push({ t, type: 'pocket', i, pocket: k, x: b.x, y: b.y });
+          events.push({ t, type: 'pocket', i, pocket: k, x: b.x, y: b.y, vx: pvx, vy: pvy });
           if (i === cueIndex) cueRollWatch = false;
           rec(i, t);
           if (i === stopIndex) done = true;
@@ -443,4 +576,33 @@ export function trackPos(tr, t) {
   const span = ts[hi] - ts[lo];
   const f = span > 0 ? (t - ts[lo]) / span : 1;
   return [tr.x[lo] + (tr.x[hi] - tr.x[lo]) * f, tr.y[lo] + (tr.y[hi] - tr.y[lo]) * f, lo];
+}
+
+/** 在轨迹上取 t 时刻的完整状态（位置与角速度线性插值） */
+export function trackState(tr, t) {
+  const ts = tr.t;
+  if (t <= ts[0]) {
+    return { x: tr.x[0], y: tr.y[0], wx: tr.wx[0], wy: tr.wy[0], wz: tr.wz[0], mode: tr.m[0], idx: 0 };
+  }
+  const last = ts.length - 1;
+  if (t >= ts[last]) {
+    return { x: tr.x[last], y: tr.y[last], wx: tr.wx[last], wy: tr.wy[last], wz: tr.wz[last], mode: tr.m[last], idx: last };
+  }
+  let lo = 0, hi = last;
+  while (hi - lo > 1) {
+    const mid = (lo + hi) >> 1;
+    if (ts[mid] <= t) lo = mid; else hi = mid;
+  }
+  const span = ts[hi] - ts[lo];
+  const f = span > 0 ? (t - ts[lo]) / span : 1;
+  const lerp = (arr) => arr[lo] + (arr[hi] - arr[lo]) * f;
+  return {
+    x: lerp(tr.x),
+    y: lerp(tr.y),
+    wx: lerp(tr.wx),
+    wy: lerp(tr.wy),
+    wz: lerp(tr.wz),
+    mode: tr.m[lo],
+    idx: lo,
+  };
 }

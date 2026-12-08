@@ -1,50 +1,54 @@
 import { TABLES, DEFAULT_PHYS, NOISE_LEVELS, LEVEL_ORDER, G } from './physics/presets.js';
 import { buildTable } from './physics/table.js';
-import { simulate, trackPos } from './physics/sim.js';
+import { simulate } from './physics/sim.js';
 import { strike, MISCUE_LIMIT } from './physics/cue.js';
 import { perturbShot, makeRng } from './physics/noise.js';
 import { railLines } from './physics/solver.js';
 import { AI_STYLES, cueSpeedFor } from './game/ai.js';
 import {
   createGame, evaluateShot, applyOutcome, ballOn, onDescription, aiContext, pointsRemaining,
-  respotColor, respotEight, inRegion, clampToRegion, defaultCueSpot, GROUP_NAME,
+  snookerStatus, concedeFrame, passTurnBack,
+  respotColor, respotEight, respotNine, inRegion, clampToRegion, defaultCueSpot, GROUP_NAME,
 } from './game/rules.js';
 import { LAYOUTS, newObjectBall, respotCue, snookerSpots } from './layouts.js';
-import { makeView, drawTable, drawBall, drawTrack, ghostCircle, drawLabel, drawCue } from './render.js';
+import McWorker from './mc-worker.js?worker';
+import { Scene3D } from './scene3d/index.js';
+import { createSoundEngine } from './scene3d/audio.js';
 
 const $ = (id) => document.getElementById(id);
 const DEG = 180 / Math.PI;
 const MC_N = 120;
-const FINE_AIM_PER_PX = 0.005 / DEG;
 const FINE_HIT_PER_PX = 0.002;
 
-const V_MIN = 0.25, V_NORMAL = 4.2, V_BREAK = 9.5, V_EXP = 2.4;
+const V_MIN = 0.25, V_NORMAL = 4.2, V_BREAK = 10.5, V_EXP = 2.4;
 const clamp = (value, min, max) => Math.min(max, Math.max(min, value));
 const posToSpeed = (pos) => V_MIN + (speedLimit() - V_MIN) * (pos / 1000) ** V_EXP;
 const speedToPos = (speed) => 1000 * ((clamp(speed, V_MIN, speedLimit()) - V_MIN) / (speedLimit() - V_MIN)) ** (1 / V_EXP);
-const SPEED_CLASSES = [[0.7, '推球'], [1.3, '轻'], [2.4, '中'], [4, '中重'], [6.5, '重'], [Infinity, '开球级']];
+const SPEED_CLASSES = [[0.7, '推球'], [1.3, '轻'], [2.4, '中'], [4, '中重'], [6.5, '重'], [Infinity, '开球']];
 const speedClass = (v) => SPEED_CLASSES.find(([lim]) => v < lim)[1];
 const CLOTH_MU = {
-  eight: { slow: 0.011, std: 0.008, fast: 0.006 },
-  snooker: { slow: 0.009, std: 0.007, fast: 0.005 },
-  pool: { slow: 0.013, std: 0.01, fast: 0.008 },
+  eight: { slow: 0.016, std: 0.012, fast: 0.0095 },
+  snooker: { slow: 0.0135, std: 0.010, fast: 0.008 },
+  pool: { slow: 0.015, std: 0.011, fast: 0.0085 },
 };
 
 const S = {
   mode: 'practice',
   tab: 'detail',
+  drawerOpen: false,
+  cameraMode: 'fp',
+  practiceAid: 'basic',
   tableKey: 'eight',
   table: null,
   phys: null,
   cloth: 'std',
-  layoutKey: 'single',
+  layoutKey: 'position',
   balls: [],
   aim: 0,
-  locked: false,
-  precision: null,
+  precision: false,
   side: 0,
   height: 0,
-  ballSpeed: 1.0,
+  ballSpeed: 1.4,
   powerRange: 'normal',
   elev: 0,
   noiseKey: 'amateur',
@@ -65,30 +69,60 @@ const S = {
   hoverBall: -1,
   message: '',
   opts: { allPaths: false, ghost: true, window: true, landing: 'region' },
-  // 对局
   game: null,
-  match: { opp: 'cpu-amateur', aid: 'basic', humanNoise: 'off' },
+  match: { opp: 'cpu-club', aid: 'basic', humanNoise: 'off', style: 'balanced', styleB: 'balanced', prefer147: false, raceTo: 1 },
+  series: { raceTo: 1, wins: [0, 0], frameNo: 1, breaker: 0 },
+  calledPocket: -1,
+  calledPocketManual: false,
+  aiCalledPocket: -1,
   cpu: { id: 0, busy: false },
 };
 
-const canvas = $('table');
-const ctx = canvas.getContext('2d');
-let view = null;
-let aimMouseX = null;
+const viewport = $('viewport3d');
+const scene3d = new Scene3D(viewport);
+const sound = createSoundEngine();
 
 const fullBall = (b) => ({ vx: 0, vy: 0, wx: 0, wy: 0, wz: 0, on: true, ...b });
 const shot = () => ({ aim: S.aim, speed: cueSpeedFor(S.ballSpeed, S.table, S.phys), side: S.side, height: S.height, elev: S.elev });
 const snapshot = () => S.balls.map((b) => ({ ...b }));
 const inMatch = () => S.mode === 'match' && S.game;
 const isCpuTurn = () => inMatch() && !S.game.over && S.game.players[S.game.turn].cpu;
-const aid = () => (inMatch() ? S.match.aid : 'full');
+const aid = () => (inMatch() ? S.match.aid : S.practiceAid);
 const canAct = () => !S.anim && !(inMatch() && (S.game.over || isCpuTurn() || S.cpu.busy));
-const breakPower = () => inMatch() ? !!S.game.breakShot : S.powerRange === 'break';
-const speedLimit = () => breakPower() ? V_BREAK : V_NORMAL;
+const breakPower = () => (inMatch() ? !!S.game.breakShot : S.powerRange === 'break');
+const speedLimit = () => (breakPower() ? V_BREAK : V_NORMAL);
 
 function pushHistory() {
   S.history.push(snapshot());
   if (S.history.length > 50) S.history.shift();
+}
+
+function activeCameraMode() {
+  if (S.cameraMode === 'fp' && (S.anim || isCpuTurn())) return 'follow';
+  return S.cameraMode;
+}
+
+function syncSceneAids() {
+  scene3d.syncAids({
+    table: S.table,
+    balls: S.balls,
+    aim: S.aim,
+    pred: S.anim ? S.anim.res : S.pred,
+    aidLevel: aid(),
+    opts: S.opts,
+    hoverBall: S.hoverBall,
+    canDragHover: S.hoverBall >= 0 && canDrag(S.hoverBall),
+    ballInHand: inMatch() && S.game.ballInHand && !isCpuTurn() && !S.game.over ? S.game.ballInHand : null,
+    isAnim: !!S.anim,
+    animT: S.anim?.t ?? 0,
+    win: S.win,
+    mc: S.mc,
+    tab: S.tab,
+    landingEllipse: landingEllipse(),
+    guide: S.guide && S.guide.sig === ballsSig() ? S.guide : null,
+    comparison: comparisonForSetup(),
+    calledPocket: isHumanOnEight() ? S.calledPocket : -1,
+  });
 }
 
 // ---------------- 球台 / 摆球 ----------------
@@ -96,13 +130,15 @@ function pushHistory() {
 function setTable(key) {
   S.tableKey = key;
   S.ballSpeed = Math.min(S.ballSpeed, speedLimit());
-  $('tableSel').value = key;
+  document.querySelectorAll('#tableSeg button').forEach((b) => b.classList.toggle('on', b.dataset.table === key));
   S.table = buildTable(TABLES[key]);
   S.phys = { ...DEFAULT_PHYS[key], mu_r: CLOTH_MU[key][S.cloth] };
   S.pred = null;
   S.mc = null;
   S.win = null;
   S.balls = [];
+  scene3d.setTable(S.table);
+
   const sel = $('layoutSel');
   sel.innerHTML = '';
   for (const [k, l] of Object.entries(LAYOUTS[key])) {
@@ -111,10 +147,21 @@ function setTable(key) {
     o.textContent = l.name;
     sel.appendChild(o);
   }
+  const cpSel = $('calledPocketSel');
+  cpSel.innerHTML = '';
+  S.table.pockets.forEach((p, idx) => {
+    const o = document.createElement('option');
+    o.value = idx;
+    o.textContent = p.name;
+    cpSel.appendChild(o);
+  });
+  S.calledPocket = 0;
+  S.calledPocketManual = false;
   buildParamPanel();
   renderRulesText();
-  resize();
-  setLayout(Object.keys(LAYOUTS[key])[0]);
+  const preferred = 'position' in LAYOUTS[key] ? 'position' : Object.keys(LAYOUTS[key])[0];
+  setLayout(preferred);
+  scene3d.cameraRig.snap({ table: S.table, cue: S.balls[0], aim: S.aim });
 }
 
 function setLayout(key) {
@@ -126,14 +173,14 @@ function setLayout(key) {
   S.anim = null;
   const cue = S.balls[0], obj = S.balls[1];
   if (obj) S.aim = Math.atan2(obj.y - cue.y, obj.x - cue.x);
-  S.precision = null;
-  S.locked = false;
+  S.precision = false;
   updateAimOut();
   S.message = '';
   S.guide = null;
   S.solve = null;
   renderSolve();
-  schedulePredict();
+  predict();
+  scene3d.cameraRig.snap({ table: S.table, cue: S.balls[0], aim: S.aim });
 }
 
 let predPending = false;
@@ -146,28 +193,50 @@ function schedulePredict() {
   });
 }
 
+function isHumanOnEight() {
+  if (!inMatch() || S.game.over || isCpuTurn() || S.game.kind !== 'eight' || S.game.breakShot) return false;
+  const on = ballOn(S.game, S.balls);
+  return on.length === 1 && S.balls[on[0]]?.num === 8;
+}
+
+function syncCalledPocket() {
+  const show = isHumanOnEight() && !S.anim;
+  $('calledPocketWrap').hidden = !show;
+  if (!show) return;
+  if (!S.calledPocketManual && S.pred) {
+    const fh = S.pred.firstHit;
+    if (fh && S.balls[fh.obj]?.num === 8 && !S.pred.balls[fh.obj].on) {
+      S.calledPocket = S.pred.balls[fh.obj].pocket;
+    }
+  }
+  if (S.calledPocket < 0 || S.calledPocket >= S.table.pockets.length) S.calledPocket = 0;
+  $('calledPocketSel').value = String(S.calledPocket);
+}
+
 function predict() {
-  if (S.anim) return;
+  if (S.anim || !S.balls.length) return;
   const t0 = performance.now();
   const { ball, info } = strike(S.balls[0], S.table, S.phys, shot());
   S.info = info;
   S.pred = simulate([ball, ...S.balls.slice(1)], S.table, S.phys, { record: true });
   S.predMs = performance.now() - t0;
+  syncCalledPocket();
   refreshTargetSel();
   renderHitInfo();
   renderResult();
   requestMC();
   renderHUD();
-  draw();
+  syncSceneAids();
 }
 
 // ---------------- 后台计算 ----------------
 
-const workerUrl = new URL('./mc-worker.js', import.meta.url);
-const mcWorker = new Worker(workerUrl, { type: 'module' });
-const solveWorker = new Worker(workerUrl, { type: 'module' });
-const aiWorker = new Worker(workerUrl, { type: 'module' });
-for (const w of [mcWorker, solveWorker, aiWorker]) w.onerror = (e) => console.error('worker error', e.message, e.filename, e.lineno);
+const mcWorker = new McWorker();
+const solveWorker = new McWorker();
+const aiWorker = new McWorker();
+for (const w of [mcWorker, solveWorker, aiWorker]) {
+  w.onerror = (e) => console.error('worker error', e.message, e.filename, e.lineno);
+}
 mcWorker.onmessage = (e) => {
   const d = e.data;
   if (d.id !== S.mcId) return;
@@ -175,7 +244,7 @@ mcWorker.onmessage = (e) => {
   else S.mc = d;
   renderMC();
   renderHUD();
-  draw();
+  syncSceneAids();
 };
 solveWorker.onmessage = (e) => {
   const d = e.data;
@@ -202,14 +271,14 @@ function requestMC() {
   if (!fh || aid() !== 'full' || isCpuTurn()) { renderMC(); return; }
   const cue = S.balls[0];
   const tb = S.pred.balls[fh.obj];
-  const N = S.tab === 'tol' && S.noiseKey !== 'off' ? MC_N : 0;
+  const N = S.drawerOpen && S.tab === 'tol' && S.noiseKey !== 'off' ? MC_N : 0;
   S.mc = N ? { id, samples: [], done: false, N } : null;
   renderMC();
   mcTimer = setTimeout(() => {
     mcWorker.postMessage({
       kind: 'mc', id, tableKey: S.tableKey, balls: S.balls, phys: S.phys, shot: shot(),
       noise: NOISE_LEVELS[S.noiseKey] ?? NOISE_LEVELS.amateur, N,
-      windowTracks: S.tab === 'tol' && S.opts.window,
+      windowTracks: S.drawerOpen && S.tab === 'tol' && S.opts.window,
       targetIndex: fh.obj, pocket: tb.on ? -1 : tb.pocket,
       contactDist: Math.hypot(fh.cueX - cue.x, fh.cueY - cue.y),
     });
@@ -224,7 +293,7 @@ function startSolve(mode) {
   S.guide = null;
   renderSolve();
   solveWorker.postMessage({ kind: 'solve', id, mode, tableKey: S.tableKey, balls: S.balls, phys: S.phys, shot: shot(), targetIndex: ti });
-  draw();
+  syncSceneAids();
 }
 
 const sortedSols = () => (S.solve ? S.solve.sols.slice().sort((a, b) => b.width - a.width) : []);
@@ -233,11 +302,11 @@ function selectSolution(i) {
   const sol = sortedSols()[i];
   if (!sol || !canAct()) return;
   S.aim = sol.aim;
-  setAimPrecision(null);
+  S.precision = false;
   S.guide = { ...sol, ti: S.solve.ti, sig: ballsSig(), idx: i };
   syncControls();
-  renderSolve();
   schedulePredict();
+  renderSolve();
 }
 
 function refreshTargetSel() {
@@ -257,10 +326,11 @@ function refreshTargetSel() {
   else if (fh) sel.value = fh.obj;
 }
 
-// ---------------- 击球与动画 ----------------
+// ---------------- 击球与 3D 动画 ----------------
 
 function shoot() {
   if (!canAct()) return;
+  sound.unlock();
   let s = shot();
   let noisy = false;
   const nk = inMatch() ? S.match.humanNoise : $('shootNoise').checked ? S.noiseKey : 'off';
@@ -272,29 +342,43 @@ function shoot() {
 }
 
 function shootWith(s, noisy) {
-  if (S.precision) setAimPrecision(null);
-  const { ball } = strike(S.balls[0], S.table, S.phys, s);
+  S.precision = false;
+  if (inMatch() && S.game.pendingFoulChoice) S.game.pendingFoulChoice = false;
+  const { ball, info } = strike(S.balls[0], S.table, S.phys, s);
   const res = simulate([ball, ...S.balls.slice(1)], S.table, S.phys, { record: true, recordEvery: 1 / 240 });
   if (!inMatch()) pushHistory();
-  S.anim = { res, start: performance.now(), noisy };
+
+  sound.cueStrike(S.ballSpeed, info.miscue);
+  const pb = Math.max(0.06, (speedToPos(S.ballSpeed) / 1000) * 0.22);
+  scene3d.triggerStrikeAnim(pb, 95);
+  scene3d.prepareShot(res);
+
+  S.anim = { res, start: performance.now(), noisy, t: 0, evIdx: 0 };
   S.message = '';
   S.guide = null;
   renderHUD();
-  requestAnimationFrame(animate);
+  syncSceneAids();
 }
 
-function animate(now) {
+function stepAnimation(now) {
   const a = S.anim;
   if (!a) return;
   const simT = ((now - a.start) / 1000) * S.playback;
-  if (simT >= a.res.duration) {
+  a.t = simT;
+
+  while (a.evIdx < a.res.events.length && a.res.events[a.evIdx].t <= simT) {
+    const ev = a.res.events[a.evIdx++];
+    if (ev.type === 'ball') sound.ballHit(ev.speed);
+    else if (ev.type === 'cushion' || ev.type === 'jaw') sound.cushionHit(ev.speed);
+    else if (ev.type === 'pocket') sound.pocketDrop();
+  }
+
+  const hasPocketTail = a.res.events.some((ev) => ev.type === 'pocket');
+  const finishAt = a.res.duration + (hasPocketTail ? 0.36 : 0.02);
+  if (simT >= finishAt) {
     if (inMatch()) finishMatchShot(a);
     else finishPracticeShot(a);
-    return;
   }
-  a.t = simT;
-  draw();
-  requestAnimationFrame(animate);
 }
 
 function finishPracticeShot(a) {
@@ -313,6 +397,8 @@ function finishPracticeShot(a) {
     S.balls[0] = { ...S.balls[0], x, y, on: true, pocket: undefined };
   }
   S.anim = null;
+  const obj = S.balls[1];
+  if (obj && !cue.on) S.aim = Math.atan2(obj.y - S.balls[0].y, obj.x - S.balls[0].x);
   predict();
 }
 
@@ -321,7 +407,7 @@ function undo() {
   const h = S.history.pop();
   if (!h) return;
   S.balls = h;
-  S.message = '已撤销';
+  S.message = '已撤销上一杆';
   schedulePredict();
 }
 
@@ -331,25 +417,30 @@ const RULES_TEXT = {
   eight: `<ul>
     <li>开球：母球放在开球线后。至少 4 颗球碰库或有球进袋才算合法开球；开球打进 8 号球则 8 号球复位。</li>
     <li>开球后台面开放，第一颗合法打进的球决定球组（全色 1–7 / 花色 9–15）。台面开放时不能先碰 8 号球。</li>
-    <li>每杆必须先碰到本方球；碰球后必须有球进袋或有球碰库。</li>
-    <li>犯规（没碰到球、先碰错球、碰球后无球碰库、母球落袋）由对方获得自由球，可把母球放在台面任意位置。</li>
-    <li>打进本方球可继续击球。本方球清完后打 8 号球，合法打进获胜；提前打进 8 号球或打进时犯规判负。</li>
+    <li>每杆必须先碰到本方球；碰球后必须有球进袋或有球碰库。犯规由对方获得全台自由球（中八无三连犯规判负）。</li>
+    <li>本方球清完后打 8 号球需指定袋口（报袋），合法打进指定袋口获胜，进错袋、提前打进或打进时犯规判负。</li>
+  </ul>`,
+  pool: `<ul>
+    <li>始终必须先撞击台面上号码最小的球；开球需至少 4 颗目标球碰库或有球进袋。</li>
+    <li>合法打进任意目标球即可继续击球；犯规（先碰错号球、无碰球、无碰库、母球落袋）对方获得全台自由球。</li>
+    <li>三连犯规判负：同一方连续三次犯规将直接输掉本局（两次连续犯规后给出警告）。</li>
+    <li>任何时候只要合法先碰最低号球并直接或借库/传球打进 9 号球即获胜；犯规打进 9 号球则 9 号球复位。</li>
   </ul>`,
   snooker: `<ul>
     <li>红球与彩球交替击打：打进红球得 1 分，接着打任意彩球（黄 2、绿 3、咖啡 4、蓝 5、粉 6、黑 7），彩球进袋后复位。</li>
-    <li>红球全部进袋后，按黄、绿、咖啡、蓝、粉、黑的顺序清彩，此时进袋的彩球不再复位，黑球进袋时本局结束，分高者胜。</li>
-    <li>犯规（没碰到球、先碰到非目标球、打进非目标球、母球落袋）对方得分，至少 4 分，取所涉及球的最高分值。母球落袋后对方在 D 区内放母球。</li>
-    <li>简化：彩球阶段先碰到的彩球即视为指定球；没有实现“自由球”“复位重打（miss）”和平分时的黑球决胜。</li>
+    <li>红球全部进袋后按顺序清彩，黑球进袋若双方平分则黑球复位至黑球点，D 区自由球一杆争黑定胜负。</li>
+    <li>犯规对方得分（4–7 分），非母球落袋时由接手方决定自己打或让犯规方继续打；明球（未被做斯诺克）连续三次未先碰目标球判负。</li>
+    <li>超分提示与认输：当落后分差超过台面剩余最高分时提示所需斯诺克杆数；可主动认输或让落后过多的电脑自动认输。</li>
   </ul>`,
 };
 
 function renderRulesText() {
-  $('rulesText').innerHTML = RULES_TEXT[$('matchTableSel').value];
+  $('rulesText').innerHTML = RULES_TEXT[$('matchTableSel').value] ?? '';
 }
 
-function openMatchSetup() {
-  if (S.precision) setAimPrecision(null);
-  $('matchTableSel').value = S.tableKey === 'pool' ? 'eight' : S.tableKey;
+function openMatchSetup(preselectTable = null) {
+  S.precision = false;
+  $('matchTableSel').value = preselectTable ?? S.tableKey;
   updateMatchSetup();
   $('matchDialog').showModal();
 }
@@ -363,20 +454,28 @@ function updateMatchSetup() {
   $('styleLabel').textContent = watch ? '电脑 A 打法' : '电脑打法';
   $('humanNoiseField').hidden = watch;
   $('cpu147Field').hidden = !(hasCpu && $('matchTableSel').value === 'snooker');
-  $('matchSetupNote').textContent = inMatch() ? '开始新对局会结束当前这一局。'
-    : '选好球台、对手和辅助线，再开始对局。';
+  $('matchSetupNote').textContent = inMatch()
+    ? '开始新对局会结束当前这一局。'
+    : '选好球台规则、对手与辅助线，即可开杆对战。';
   renderRulesText();
 }
 
-function startMatch(config = null) {
-  if (S.tableKey === 'pool') {
-    openMatchSetup();
-    return;
-  }
+function startMatch(config = null, { keepSeries = false } = {}) {
   S.match = config ?? {
-    opp: $('oppSel').value, aid: $('aidSel').value, humanNoise: $('humanNoiseSel').value,
-    style: $('styleSel').value, styleB: $('styleBSel').value, prefer147: $('cpu147').checked,
+    opp: $('oppSel').value,
+    aid: $('aidSel').value,
+    humanNoise: $('humanNoiseSel').value,
+    style: $('styleSel').value,
+    styleB: $('styleBSel').value,
+    prefer147: $('cpu147').checked,
+    raceTo: Number($('raceSel').value) || 1,
   };
+  if (keepSeries) {
+    S.series.frameNo++;
+    S.series.breaker = 1 - S.series.breaker;
+  } else {
+    S.series = { raceTo: S.match.raceTo || 1, wins: [0, 0], frameNo: 1, breaker: 0 };
+  }
   const { opp, style, styleB } = S.match;
   const level = opp.startsWith('cpu-') || opp.startsWith('watch-') ? opp.split('-')[1] : null;
   const lvName = level && NOISE_LEVELS[level].name;
@@ -385,25 +484,32 @@ function startMatch(config = null) {
   if (!level) players = [{ name: '玩家 1', cpu: false }, { name: '玩家 2', cpu: false }];
   else if (opp.startsWith('watch-')) players = [cpu('电脑 A', style), cpu('电脑 B', styleB)];
   else players = [{ name: '你', cpu: false }, cpu('电脑', style)];
+
   S.mode = 'match';
   S.game = createGame(S.tableKey, players);
+  S.game.turn = S.series.breaker;
   S.cpu.id++;
   S.cpu.busy = false;
   S.anim = null;
   S.comparison = null;
-  S.balls = LAYOUTS[S.tableKey][S.tableKey === 'eight' ? 'rack15' : 'full'].make(S.table).map(fullBall);
+  S.calledPocket = 0;
+  S.calledPocketManual = false;
+  S.aiCalledPocket = -1;
+
+  const rackKey = S.tableKey === 'eight' ? 'rack15' : S.tableKey === 'pool' ? 'rack9' : 'full';
+  S.balls = LAYOUTS[S.tableKey][rackKey].make(S.table).map(fullBall);
+  scene3d.cameraRig.resetFollow();
   const [x, y] = defaultCueSpot(S.game.ballInHand, S.table, S.balls);
   S.balls[0] = { ...S.balls[0], x, y };
   aimAtRack();
-  S.ballSpeed = S.tableKey === 'eight' ? 7 : 1.5;
+  S.ballSpeed = S.tableKey === 'snooker' ? 1.5 : 8.8;
   S.side = 0;
-  S.height = 0;
+  S.height = S.tableKey === 'snooker' ? 0 : -0.1;
   S.elev = 0;
-  S.precision = null;
-  S.locked = false;
+  S.precision = false;
   S.solve = null;
   S.guide = null;
-  S.message = S.tableKey === 'eight' ? '开球：可在开球线后拖动母球' : '开球：可在 D 区内拖动母球';
+  S.message = S.tableKey === 'snooker' ? '开球：可在 D 区内拖动母球' : '开球：可在开球线后拖动母球';
   $('overlay').hidden = true;
   renderScoreboard();
   updateModeUI();
@@ -411,6 +517,7 @@ function startMatch(config = null) {
   syncControls();
   renderMatchLog();
   predict();
+  scene3d.cameraRig.snap({ table: S.table, cue: S.balls[0], aim: S.aim });
   if (isCpuTurn()) cpuTurn();
 }
 
@@ -426,13 +533,13 @@ function setMode(mode) {
     openMatchSetup();
     return;
   }
-  if (!inMatch()) { setTab('detail'); return; }
+  if (!inMatch()) { return; }
   S.mode = 'practice';
   S.game = null;
   S.cpu.id++;
   S.cpu.busy = false;
   S.anim = null;
-  S.ballSpeed = 1.0;
+  S.ballSpeed = 1.4;
   S.powerRange = 'normal';
   S.side = S.height = S.elev = 0;
   $('overlay').hidden = true;
@@ -445,19 +552,16 @@ function setMode(mode) {
 function updateModeUI() {
   const m = inMatch();
   document.querySelectorAll('#modeSeg button').forEach((b) => b.classList.toggle('on', b.dataset.mode === (m ? 'match' : 'practice')));
-  $('layoutSel').disabled = !!m;
-  $('layoutSel').hidden = !!m;
-  $('tableSel').disabled = !!m;
-  $('undoBtn').disabled = !!m;
-  $('resetBtn').textContent = m ? '重新开局' : '重摆';
+  $('practiceBar').hidden = !!m;
   $('scoreboard').hidden = !m;
+  $('undoBtn').hidden = !!m;
+  $('resetBtn').textContent = m ? '新开局' : '重摆';
   document.querySelector('[data-tab="match"]').hidden = !m;
-  $('stageTitle').textContent = m ? '对局球桌' : '击球练习';
-  renderAimHint();
   $('startMatch').textContent = m ? '开始新对局' : '开始对局';
   document.querySelectorAll('#clothSeg button, #params input, #params button').forEach((control) => { control.disabled = !!m; });
+  syncAidPills();
+  renderAimHint();
   updateMatchSetup();
-  resize();
 }
 
 function finishMatchShot(a) {
@@ -465,7 +569,12 @@ function finishMatchShot(a) {
   const res = a.res;
   const before = S.balls;
   const shooter = g.players[g.turn].name;
-  const out = evaluateShot(g, before, res, S.table);
+  const onBefore = ballOn(g, before);
+  const onEight = g.kind === 'eight' && !g.breakShot && onBefore.length === 1 && before[onBefore[0]]?.num === 8;
+  const calledPocket = onEight ? (g.players[g.turn].cpu ? S.aiCalledPocket : S.calledPocket) : -1;
+  const out = evaluateShot(g, before, res, S.table, { calledPocket });
+  S.calledPocketManual = false;
+  S.aiCalledPocket = -1;
   const keep = [];
   res.balls.forEach((b, i) => {
     const nb = { ...b, vx: 0, vy: 0, wx: 0, wy: 0, wz: 0 };
@@ -475,7 +584,11 @@ function finishMatchShot(a) {
   for (const b of keep) {
     if (!b.pending) continue;
     const placed = keep.filter((x) => !x.pending && x.on);
-    const [x, y] = g.kind === 'eight' ? respotEight(S.table, placed, b) : respotColor(S.table, placed, b);
+    const [x, y] = g.kind === 'eight'
+      ? respotEight(S.table, placed, b)
+      : g.kind === 'pool'
+        ? respotNine(S.table, placed, b)
+        : respotColor(S.table, placed, b);
     b.x = x;
     b.y = y;
     delete b.pending;
@@ -491,7 +604,8 @@ function finishMatchShot(a) {
   }
   S.balls = keep;
   S.anim = null;
-  S.message = `${max147 ? '🎉 147 满分杆！' : ''}${shooter}：${g.message}`;
+  S.message = `${max147 ? '147 满分杆 · ' : ''}${shooter}：${g.message}`;
+  if (g.over && g.winner >= 0) S.series.wins[g.winner]++;
   renderScoreboard();
   renderMatchLog();
   if (g.over) {
@@ -503,8 +617,8 @@ function finishMatchShot(a) {
     predict();
     cpuTurn();
   } else {
+    scene3d.cameraRig.resetFollow();
     aimAtRack();
-    S.locked = false;
     updateAimOut();
     predict();
   }
@@ -512,15 +626,18 @@ function finishMatchShot(a) {
 
 function showGameOver() {
   const g = S.game;
+  const seriesDone = S.series.raceTo <= 1 || S.series.wins.some((w) => w >= S.series.raceTo);
   let title;
   if (g.winner < 0) title = '平局';
-  else if (g.players[g.winner].cpu) title = `${g.players[g.winner].name} 获胜`;
-  else title = g.players.every((p) => !p.cpu) ? `${g.players[g.winner].name} 获胜` : '你赢了！';
-  const score = g.kind === 'snooker' ? `<p>${g.scores[0]} : ${g.scores[1]}</p>` : `<p>${g.message}</p>`;
+  else if (g.players[g.winner].cpu) title = `${g.players[g.winner].name} ${seriesDone && S.series.raceTo > 1 ? '赢得比赛' : '赢下本局'}`;
+  else title = g.players.every((p) => !p.cpu) ? `${g.players[g.winner].name} 获胜` : (seriesDone && S.series.raceTo > 1 ? '你赢得了整场比赛！' : '你赢了本局！');
+  const seriesLine = S.series.raceTo > 1 ? `<p class="dim">总局分 ${S.series.wins[0]} : ${S.series.wins[1]}（抢 ${S.series.raceTo} 局 · 第 ${S.series.frameNo} 局）</p>` : '';
+  const score = g.kind === 'snooker' ? `<p>${g.scores[0]} : ${g.scores[1]} · ${g.message}</p>${seriesLine}` : `<p>${g.message}</p>${seriesLine}`;
   const ov = $('overlay');
-  ov.innerHTML = `<div class="card"><h3>${title}</h3>${score}<button class="primary" id="againBtn">再来一局</button> <button id="toPractice">回到练习</button></div>`;
+  const primaryLabel = seriesDone ? '再来一局' : '下一局';
+  ov.innerHTML = `<div class="card"><h3>${title}</h3>${score}<button class="primary" id="againBtn">${primaryLabel}</button> <button id="toPractice">回到自由练习</button></div>`;
   ov.hidden = false;
-  $('againBtn').addEventListener('click', () => startMatch(S.match));
+  $('againBtn').addEventListener('click', () => startMatch(S.match, { keepSeries: !seriesDone }));
   $('toPractice').addEventListener('click', () => setMode('practice'));
 }
 
@@ -531,16 +648,6 @@ function cpuTurn() {
   const id = ++S.cpu.id;
   S.message = `${p.name} 思考中…`;
   renderHUD();
-  if (g.kind === 'eight' && g.breakShot) {
-    // 开球：全力冲顶球
-    setTimeout(() => {
-      if (id !== S.cpu.id) return;
-      const c = S.balls[0];
-      const apex = S.balls.slice(1).sort((a, b) => Math.hypot(a.x - c.x, a.y - c.y) - Math.hypot(b.x - c.x, b.y - c.y))[0];
-      executeCpuPlan({ kind: 'break', shot: { aim: Math.atan2(apex.y - c.y, apex.x - c.x), side: 0, height: -0.1, elev: 0 }, ballSpeed: { elite: 9.5, pro: 9.5, club: 8.5, amateur: 7.5, beginner: 6 }[p.level] ?? 8 });
-    }, 500);
-    return;
-  }
   const c = aiContext(g, S.balls);
   aiWorker.postMessage({
     kind: 'ai', id, tableKey: S.tableKey, phys: S.phys, balls: S.balls, ...c, prefer147: !!S.match.prefer147,
@@ -551,35 +658,66 @@ function cpuTurn() {
 function executeCpuPlan(plan) {
   const g = S.game;
   const p = g.players[g.turn];
+  const id = S.cpu.id;
+  if (plan.kind === 'concede') {
+    S.message = `${p.name} 认输（${plan.reason}）`;
+    renderHUD();
+    setTimeout(() => {
+      if (id !== S.cpu.id || !inMatch() || S.game.over) return;
+      S.cpu.busy = false;
+      concedeFrame(S.game, S.game.turn);
+      if (S.game.winner >= 0) S.series.wins[S.game.winner]++;
+      renderScoreboard();
+      renderMatchLog();
+      showGameOver();
+      predict();
+    }, 950);
+    return;
+  }
+  if (plan.kind === 'pass-back') {
+    S.message = `${p.name} 选择让对方继续击球`;
+    renderHUD();
+    setTimeout(() => {
+      if (id !== S.cpu.id || !inMatch() || S.game.over) return;
+      S.cpu.busy = false;
+      passTurnBack(S.game);
+      renderScoreboard();
+      renderMatchLog();
+      predict();
+      if (isCpuTurn()) cpuTurn();
+    }, 850);
+    return;
+  }
+
   if (plan.cue) S.balls[0] = { ...S.balls[0], x: plan.cue[0], y: plan.cue[1] };
   S.aim = plan.shot.aim;
   S.ballSpeed = plan.ballSpeed;
   S.side = plan.shot.side;
   S.height = plan.shot.height;
   S.elev = 0;
+  S.aiCalledPocket = plan.pocket ?? -1;
   syncControls();
-  const kindName = { pot: '进攻', safety: '防守', break: '开球', 'snooker-opening': '防守开球', fallback: '碰球', bank: '一库翻袋', kick: '一库解球' }[plan.kind] ?? '';
+  const kindName = {
+    pot: '进攻', safety: '防守', 'snooker-hunt': '做斯诺克', combo9: '传球进 9',
+    break: '开球', 'snooker-opening': '防守开球', fallback: '碰球', bank: '一库翻袋', kick: '一库解球',
+  }[plan.kind] ?? '';
   const extra = [strokeName(plan.shot, plan.ballSpeed)];
   if (plan.p !== undefined) extra.push(`估计进球率 ${Math.round(plan.p * 100)}%`);
-  if (plan.width !== undefined) extra.push(`瞄准容错 ${(plan.width * DEG).toFixed(2)}°`);
   if (plan.for147) extra.unshift('冲击 147');
   S.message = `${p.name}：${kindName}${extra.length ? `（${extra.join('，')}）` : ''}`;
   S.guide = plan.guide ? { ...plan.guide, sig: ballsSig() } : null;
   predict();
-  const id = S.cpu.id;
   setTimeout(() => {
     if (id !== S.cpu.id || !inMatch() || S.anim) return;
     S.cpu.busy = false;
     const s = perturbShot(shot(), NOISE_LEVELS[p.level], S.table.R, makeRng((Math.random() * 2 ** 32) >>> 0));
     shootWith(s, true);
-  }, plan.guide ? 2200 : 1100);
+  }, plan.guide ? 2000 : 1050);
 }
 
-/** 杆法描述，例如“中力 · 低杆右塞” */
-function strokeName(shot, v) {
-  const h = shot.height, s = shot.side;
-  const hv = h > 0.08 ? '高杆' : h < -0.08 ? '低杆' : '中杆';
-  const sv = s > 0.08 ? '右塞' : s < -0.08 ? '左塞' : '';
+function strokeName(s, v) {
+  const hv = s.height > 0.08 ? '高杆' : s.height < -0.08 ? '低杆' : '中杆';
+  const sv = s.side > 0.08 ? '右塞' : s.side < -0.08 ? '左塞' : '';
   const name = hv === '中杆' && sv ? sv : hv + sv;
   return `${speedClass(v)} · ${name}`;
 }
@@ -589,6 +727,7 @@ function renderScoreboard() {
   const el = $('scoreboard');
   if (!g) { el.innerHTML = ''; return; }
   const remainOf = (grp) => S.balls.filter((b, i) => i > 0 && b.num && (grp === 'solid' ? b.num < 8 : b.num > 8));
+
   const player = (k) => {
     const p = g.players[k];
     let info = '';
@@ -597,19 +736,37 @@ function renderScoreboard() {
       const grp = g.groups[k];
       if (grp) {
         const rem = remainOf(grp);
-        info = `<span class="badge">${GROUP_NAME[grp]}</span><span class="minis">${rem.map((b) => `<i style="background:${b.color}"></i>`).join('')}</span>${rem.length ? '' : '<span class="badge red">打 8 号球</span>'}`;
+        info = `<span class="badge">${GROUP_NAME[grp]}</span><span class="minis">${rem.map((b) => `<i style="background:${b.color}"></i>`).join('')}</span>${rem.length ? '' : '<span class="badge red">8 号</span>'}`;
       } else info = '<span class="dim">未分组</span>';
-      score = `<div class="pscore">${grp ? 7 - remainOf(grp).length : 0}<small class="dim"> / 7</small></div>`;
+      score = `<div class="pscore">${grp ? 7 - remainOf(grp).length : 0}<small class="dim">/7</small></div>`;
+    } else if (g.kind === 'pool') {
+      score = '';
+      const f = g.fouls?.[k] ?? 0;
+      info = f >= 2 ? '<span class="badge warn-badge">2 犯</span>' : f === 1 ? '<span class="dim">1 犯</span>' : '';
     } else {
       score = `<div class="pscore">${g.scores[k]}</div>`;
-      info = `最高单杆 ${g.best[k]}${g.turn === k && g.brk ? ` · 本杆 ${g.brk}` : ''}`;
+      const m = g.clearMisses?.[k] ?? 0;
+      info = `<span class="dim">单杆 ${g.turn === k ? g.brk : g.best[k]}</span>${m >= 2 ? '<span class="badge warn-badge">2 失误</span>' : ''}`;
     }
-    return `<div class="player ${k === 1 ? 'right' : ''} ${g.turn === k && !g.over ? 'turn' : ''}"><div class="pname">${p.cpu ? '🤖 ' : ''}${p.name}</div>${score}<div class="pinfo">${info}</div></div>`;
+    return `<div class="player ${g.turn === k && !g.over ? 'turn' : ''}"><span class="pname">${p.name}</span>${score}${info}</div>`;
   };
-  let mid = `<b>第 ${g.shotNo + 1} 杆</b>`;
+
+  let mid = S.series.raceTo > 1
+    ? `<span class="series-badge">${S.series.wins[0]} - ${S.series.wins[1]} · 抢${S.series.raceTo}</span><b>第 ${g.shotNo + 1} 杆</b>`
+    : `<b>第 ${g.shotNo + 1} 杆</b>`;
   if (!g.over) mid += `<span>目标：${onDescription(g, S.balls)}</span>`;
-  if (g.kind === 'snooker') mid += `<span>台面剩余 ${pointsRemaining(g, S.balls)} 分</span>`;
-  if (g.ballInHand && !g.over) mid += `<span class="badge">自由球${g.ballInHand === 'D' ? '（D 区）' : g.ballInHand === 'head' ? '（开球线后）' : ''}</span>`;
+  if (g.kind === 'pool' && !g.over) {
+    const rem9 = S.balls.filter((b, i) => i > 0 && b.num && b.on !== false).sort((a, b) => a.num - b.num);
+    const lowNum = rem9[0]?.num;
+    mid += `<span class="minis">${rem9.map((b) => `<i style="background:${b.color}" class="${b.num === lowNum ? 'next-ball' : ''}" title="${b.name}"></i>`).join('')}</span>`;
+  }
+  if (g.kind === 'snooker') {
+    const st = snookerStatus(g, S.balls);
+    mid += `<span>余 ${st.remaining} 分</span>`;
+    if (g.phase === 'respottedBlack') mid += '<span class="badge warn-badge">延分争黑</span>';
+    else if (st.overScored && !g.over) mid += `<span class="badge warn-badge">已超分 · 需 ${st.snookersNeeded} 杆斯诺克</span>`;
+  }
+  if (g.ballInHand && !g.over) mid += `<span class="badge">自由球${g.ballInHand === 'D' ? '（D 区）' : g.ballInHand === 'head' ? '（开球区）' : ''}</span>`;
   el.innerHTML = player(0) + `<div class="mid">${mid}</div>` + player(1);
 }
 
@@ -619,274 +776,12 @@ function renderMatchLog() {
   if (!g) { el.innerHTML = ''; return; }
   $('matchTurn').textContent = g.over ? '本局结束' : `轮到${g.players[g.turn].name}`;
   $('matchTarget').textContent = g.over ? g.message : `目标：${onDescription(g, S.balls)}${g.ballInHand && !isCpuTurn() ? ' · 可拖动母球' : ''}`;
-  el.innerHTML = '<div class="sub">击球记录</div>' + (g.log.length ? '<ol class="log">' +
-    g.log.map((l, i) => `<li><b>${i + 1}. ${g.players[l.player].name}</b>${l.msg}</li>`).join('') + '</ol>'
+  el.innerHTML = '<div class="sub">击球记录</div>' + (g.log.length
+    ? '<ol class="log">' + g.log.map((l, i) => `<li><b>${i + 1}. ${g.players[l.player].name}</b>${l.msg}</li>`).join('') + '</ol>'
     : '<p class="dim small">击球后，进球和犯规记录会出现在这里。</p>');
 }
 
-// ---------------- 绘制 ----------------
-
-function draw() {
-  if (!view) return;
-  const t = S.table;
-  const dpr = window.devicePixelRatio || 1;
-  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
-  ctx.clearRect(0, 0, view.cssW, view.cssH);
-  drawTable(ctx, view, t);
-
-  if (S.anim) {
-    const { res } = S.anim;
-    const T = S.anim.t ?? 0;
-    res.tracks.forEach((tr, i) => {
-      const b = res.balls[i];
-      if (i === 0) drawTrack(ctx, view, tr, { colorByMode: true, width: 2, alpha: 0.85, upto: T });
-      else drawTrack(ctx, view, tr, { color: b.color, width: 2, alpha: 0.6, upto: T });
-    });
-    res.tracks.forEach((tr, i) => {
-      const b = res.balls[i];
-      if (!b.on && b.pocket !== undefined && T >= tr.t[tr.t.length - 1]) return;
-      const [x, y] = trackPos(tr, T);
-      drawBall(ctx, view, t, b, x, y);
-    });
-    drawLabel(ctx, view, 0.02, t.W - 0.04, `t = ${T.toFixed(2)} s  ×${S.playback}`);
-    return;
-  }
-
-  if (!S.balls.length) return;
-  const p = S.pred && S.pred.balls.length === S.balls.length ? S.pred : null;
-  const fh = p?.firstHit;
-  const cue = S.balls[0];
-  const level = aid();
-  const humanTurn = !isCpuTurn();
-
-  if (inMatch() && S.game.ballInHand && humanTurn && !S.game.over) drawHandRegion();
-
-  if (level === 'full' && S.tab === 'tol') drawTolerance();
-  if (level !== 'none') drawGuide();
-
-  if (p && level !== 'none') {
-    if (S.opts.ghost || level === 'basic') {
-      const L = fh ? Math.hypot(fh.cueX - cue.x, fh.cueY - cue.y) : 0.8;
-      ctx.save();
-      ctx.strokeStyle = 'rgba(255,255,255,0.45)';
-      ctx.setLineDash([2, 5]);
-      ctx.lineWidth = 1;
-      ctx.beginPath();
-      ctx.moveTo(view.X(cue.x), view.Y(cue.y));
-      ctx.lineTo(view.X(cue.x + Math.cos(S.aim) * L), view.Y(cue.y + Math.sin(S.aim) * L));
-      ctx.stroke();
-      ctx.restore();
-    }
-    if (level === 'full') {
-      p.tracks.forEach((tr, i) => {
-        if (i === 0) return;
-        const isTarget = fh && i === fh.obj;
-        if (!isTarget && !S.opts.allPaths) return;
-        const col = isTarget ? '#fff0bf' : S.balls[i].color;
-        drawTrack(ctx, view, tr, { color: col, width: isTarget ? 2 : 1.5, alpha: isTarget ? 0.9 : 0.6 });
-      });
-      drawTrack(ctx, view, p.tracks[0], { colorByMode: true, width: 2.5 });
-      p.balls.forEach((b, i) => {
-        const b0 = S.balls[i];
-        if (!b.on || Math.hypot(b.x - b0.x, b.y - b0.y) < 0.003) return;
-        if (i === 0) ghostCircle(ctx, view, t, b.x, b.y, '#ffffff', { width: 2, dash: [5, 3], cross: true, fill: 'rgba(255,255,255,0.12)' });
-        else if (S.opts.allPaths) ghostCircle(ctx, view, t, b.x, b.y, '#ccc', { dash: [4, 3] });
-      });
-      p.balls.forEach((b, i) => {
-        if (b.on || b.pocket === undefined) return;
-        const pk = t.pockets[b.pocket];
-        ctx.save();
-        ctx.strokeStyle = i === 0 ? '#ff5050' : '#7dff8c';
-        ctx.lineWidth = 3;
-        ctx.beginPath();
-        ctx.arc(view.X(pk.drawX), view.Y(pk.drawY), pk.drawR * view.scale + 3, 0, Math.PI * 2);
-        ctx.stroke();
-        ctx.restore();
-      });
-    } else if (fh) {
-      // 基础辅助：目标球出射方向的一小段
-      const ob = S.balls[fh.obj];
-      ctx.save();
-      ctx.strokeStyle = 'rgba(255,255,255,0.75)';
-      ctx.lineWidth = 2;
-      ctx.beginPath();
-      ctx.moveTo(view.X(ob.x), view.Y(ob.y));
-      ctx.lineTo(view.X(ob.x + Math.cos(fh.objDir) * 0.3), view.Y(ob.y + Math.sin(fh.objDir) * 0.3));
-      ctx.stroke();
-      ctx.restore();
-    }
-    if (fh && (S.opts.ghost || level === 'basic')) ghostCircle(ctx, view, t, fh.cueX, fh.cueY, 'rgba(255,255,255,0.85)', { dash: [3, 3] });
-  }
-
-  S.balls.forEach((b) => drawBall(ctx, view, t, b, b.x, b.y));
-  if (S.hoverBall >= 0 && S.hoverBall < S.balls.length && !S.drag && canDrag(S.hoverBall)) {
-    const b = S.balls[S.hoverBall];
-    ghostCircle(ctx, view, t, b.x, b.y, 'rgba(255,255,255,0.9)', { dash: [], width: 2 });
-  }
-  if (p && !S.drag && !(inMatch() && S.game.over)) drawCue(ctx, view, t, cue, S.aim, S.side, S.ballSpeed * 0.75);
-  if (p && level === 'full' && S.tab !== 'tol') drawForecast(p);
-}
-
-function drawForecast(prediction) {
-  const t = S.table;
-  const cb = prediction.balls[0];
-  const baseline = comparisonForSetup();
-  const same = baseline && cb.on && Math.hypot(cb.x - baseline.x, cb.y - baseline.y) * view.scale < 5;
-  const mark = (point, label, color, above = false) => {
-    if (baseline) ghostCircle(ctx, view, t, point.x, point.y, color, { dash: [3, 3] });
-    drawLabel(ctx, view, point.x + t.R * 1.3, point.y + (above ? 1 : -1) * (2 * t.R + 10 / view.scale), label, color);
-  };
-  if (baseline && !same) mark(baseline, 'A', '#ffd698', true);
-  if (cb.on && (baseline || Math.hypot(cb.x - S.balls[0].x, cb.y - S.balls[0].y) > 0.003)) {
-    mark(cb, same ? 'A / B' : baseline ? 'B' : '母球停点', '#e9fff0');
-  }
-  const first = prediction.firstHit && prediction.balls[prediction.firstHit.obj];
-  const shift = aimCorrection();
-  const pocket = first && t.pockets[first.on ? S.win?.pocket : first.pocket];
-  if (pocket && (!first.on || shift)) {
-    const y = pocket.drawY + (pocket.drawY > t.W / 2 ? -1 : 1) * (pocket.drawR + 13 / view.scale);
-    const label = first.on ? `向${shift > 0 ? '左' : '右'}调 ${Math.abs(shift * DEG).toFixed(2)}°` : '预计进袋';
-    drawLabel(ctx, view, pocket.drawX - 24 / view.scale, y, label, first.on ? '#ffd698' : '#c8f6d3');
-  }
-}
-
-function drawHandRegion() {
-  const t = S.table, r = S.game.ballInHand;
-  ctx.save();
-  ctx.fillStyle = 'rgba(255,209,102,0.10)';
-  ctx.strokeStyle = 'rgba(255,209,102,0.6)';
-  ctx.setLineDash([6, 4]);
-  ctx.beginPath();
-  if (r === 'D') {
-    const s = snookerSpots(t);
-    ctx.moveTo(view.X(s.baulk), view.Y(t.W / 2 + s.dR));
-    ctx.arc(view.X(s.baulk), view.Y(t.W / 2), s.dR * view.scale, -Math.PI / 2, Math.PI / 2, true);
-    ctx.closePath();
-  } else if (r === 'head') {
-    ctx.rect(view.X(0), view.Y(t.W), (t.L / 4) * view.scale, t.W * view.scale);
-  } else {
-    ctx.rect(view.X(0), view.Y(t.W), t.L * view.scale, t.W * view.scale);
-  }
-  ctx.fill();
-  ctx.stroke();
-  ctx.restore();
-}
-
-/** 进袋窗口（两条边界线路之间的绿色区域）与母球落点范围 */
-function drawTolerance() {
-  const w = S.win;
-  if (S.opts.window && w && w.found && w.loTrack && w.hiTrack) {
-    const a = w.loTrack, b = w.hiTrack;
-    ctx.save();
-    ctx.fillStyle = 'rgba(120,255,140,0.18)';
-    ctx.beginPath();
-    for (let k = 0; k < a.x.length; k++) ctx[k ? 'lineTo' : 'moveTo'](view.X(a.x[k]), view.Y(a.y[k]));
-    for (let k = b.x.length - 1; k >= 0; k--) ctx.lineTo(view.X(b.x[k]), view.Y(b.y[k]));
-    ctx.closePath();
-    ctx.fill();
-    ctx.strokeStyle = 'rgba(120,255,140,0.8)';
-    ctx.lineWidth = 1;
-    for (const tr of [a, b]) {
-      ctx.beginPath();
-      for (let k = 0; k < tr.x.length; k++) ctx[k ? 'lineTo' : 'moveTo'](view.X(tr.x[k]), view.Y(tr.y[k]));
-      ctx.stroke();
-    }
-    ctx.restore();
-  }
-  const mc = S.mc;
-  if (!mc || !mc.samples.length || S.opts.landing === 'off') return;
-  if (S.opts.landing !== 'region') {
-    for (const s of mc.samples) {
-      ctx.fillStyle = s.scratch ? 'rgba(255,80,80,0.95)' : s.target ? 'rgba(120,255,140,0.9)' : 'rgba(255,190,80,0.75)';
-      ctx.beginPath();
-      ctx.arc(view.X(s.x), view.Y(s.y), 2.4, 0, Math.PI * 2);
-      ctx.fill();
-    }
-  }
-  if (S.opts.landing !== 'dots') {
-    const e = landingEllipse();
-    if (!e) return;
-    ctx.save();
-    ctx.beginPath();
-    ctx.rect(view.X(0), view.Y(S.table.W), S.table.L * view.scale, S.table.W * view.scale);
-    ctx.clip();
-    for (const [k, fill, dash] of [[2.146, 'rgba(255,255,255,0.08)', [6, 4]], [1.177, 'rgba(255,255,255,0.18)', []]]) {
-      ctx.beginPath();
-      ctx.ellipse(view.X(e.mx), view.Y(e.my), Math.max(2, k * e.a * view.scale), Math.max(2, k * e.b * view.scale), -e.ang, 0, Math.PI * 2);
-      ctx.fillStyle = fill;
-      ctx.fill();
-      ctx.setLineDash(dash);
-      ctx.strokeStyle = 'rgba(255,255,255,0.8)';
-      ctx.lineWidth = 1.2;
-      ctx.stroke();
-    }
-    ctx.restore();
-  }
-}
-
-/** 母球落点的均值与协方差椭圆（只统计目标球进了的样本；太少时退回全部未落袋样本） */
-function landingEllipse() {
-  const ss = S.mc?.samples;
-  if (!ss) return null;
-  let pts = ss.filter((s) => s.target && !s.scratch);
-  let cond = true;
-  if (pts.length < 6) { pts = ss.filter((s) => !s.scratch); cond = false; }
-  if (pts.length < 6) return null;
-  const n = pts.length;
-  const mx = pts.reduce((a, s) => a + s.x, 0) / n, my = pts.reduce((a, s) => a + s.y, 0) / n;
-  let sxx = 0, syy = 0, sxy = 0;
-  for (const s of pts) { sxx += (s.x - mx) ** 2; syy += (s.y - my) ** 2; sxy += (s.x - mx) * (s.y - my); }
-  sxx /= n; syy /= n; sxy /= n;
-  const tr = sxx + syy, det = sxx * syy - sxy * sxy;
-  const disc = Math.sqrt(Math.max(0, (tr * tr) / 4 - det));
-  const l1 = tr / 2 + disc, l2 = Math.max(0, tr / 2 - disc);
-  const ang = Math.abs(sxy) < 1e-12 ? (sxx >= syy ? 0 : Math.PI / 2) : Math.atan2(l1 - sxx, sxy);
-  return { mx, my, a: Math.sqrt(l1), b: Math.sqrt(l2), ang, n, cond };
-}
-
-function drawGuide() {
-  const g = S.guide;
-  if (!g) return;
-  if (g.sig !== ballsSig()) { S.guide = null; return; }
-  const t = S.table;
-  const rail = railLines(t).find((r) => r.key === g.rail);
-  const [hx, hy] = g.railHit, [mx, my] = g.mirror;
-  const from = g.type === 'bank' ? S.balls[g.ti] : S.balls[0];
-  const to = g.type === 'bank' ? [t.pockets[g.pocket].mx, t.pockets[g.pocket].my] : [S.balls[g.ti].x, S.balls[g.ti].y];
-  ctx.save();
-  ctx.strokeStyle = 'rgba(255,209,102,0.55)';
-  ctx.setLineDash([2, 4]);
-  ctx.lineWidth = 1;
-  ctx.beginPath();
-  if (rail.axis === 'y') { ctx.moveTo(view.X(0), view.Y(rail.c)); ctx.lineTo(view.X(t.L), view.Y(rail.c)); }
-  else { ctx.moveTo(view.X(rail.c), view.Y(0)); ctx.lineTo(view.X(rail.c), view.Y(t.W)); }
-  ctx.stroke();
-  ctx.strokeStyle = '#ffd166';
-  ctx.setLineDash([7, 5]);
-  ctx.lineWidth = 1.8;
-  ctx.beginPath();
-  ctx.moveTo(view.X(from.x), view.Y(from.y));
-  ctx.lineTo(view.X(hx), view.Y(hy));
-  ctx.lineTo(view.X(to[0]), view.Y(to[1]));
-  ctx.stroke();
-  ctx.strokeStyle = 'rgba(255,209,102,0.5)';
-  ctx.setLineDash([2, 5]);
-  ctx.beginPath();
-  ctx.moveTo(view.X(hx), view.Y(hy));
-  ctx.lineTo(view.X(mx), view.Y(my));
-  ctx.stroke();
-  ctx.setLineDash([]);
-  ctx.beginPath();
-  ctx.arc(view.X(mx), view.Y(my), 5, 0, Math.PI * 2);
-  ctx.stroke();
-  ctx.fillStyle = '#ffd166';
-  ctx.beginPath();
-  ctx.arc(view.X(hx), view.Y(hy), 3.5, 0, Math.PI * 2);
-  ctx.fill();
-  ctx.restore();
-}
-
-// ---------------- 关键结果条 ----------------
+// ---------------- 实验室侧栏与 HUD ----------------
 
 function aimCorrection() {
   const w = S.win;
@@ -907,15 +802,21 @@ function renderComparison(prediction) {
   $('compareSave').hidden = !!saved;
   $('compareSave').disabled = !next?.on;
   $('compareClear').hidden = !saved;
-  if (!saved) note.textContent = next?.on === false ? '母球预计落袋，这一杆没有可固定的停点。'
-    : '先固定一个停点，再改力度或加塞，看 B 点会移到哪。';
-  else if (S.anim) note.textContent = '击球结束后，可撤销回到 A 杆的球位。';
-  else if (!comparisonForSetup()) note.textContent = '球位已经改变。撤销可返回原球位，或清除后重新固定。';
-  else if (!next?.on) note.textContent = 'A 杆母球留在台面；B 杆母球预计落袋。';
-  else {
+  if (!saved) {
+    note.textContent = next?.on === false
+      ? '母球预计落袋，这一杆没有可固定的停点。'
+      : '先固定一个停点，再改力度或加塞，看 B 点会移到哪。';
+  } else if (S.anim) {
+    note.textContent = '击球结束后，可撤销回到 A 杆的球位。';
+  } else if (!comparisonForSetup()) {
+    note.textContent = '球位已经改变。撤销可返回原球位，或清除后重新固定。';
+  } else if (!next?.on) {
+    note.textContent = 'A 杆母球留在台面；B 杆母球预计落袋。';
+  } else {
     const delta = Math.hypot(saved.x - next.x, saved.y - next.y);
-    note.textContent = delta < 0.001 ? 'A、B 停点重合。试着微调一下击打点或力度。'
-      : `两次预演的停点相差 ${(delta * 100).toFixed(1)} cm。A 为固定点，B 为当前预演。`;
+    note.textContent = delta < 0.001
+      ? 'A、B 停点重合。试着微调一下击打点或力度。'
+      : `两次预演的停点相差 ${(delta * 100).toFixed(1)} cm。`;
   }
 }
 
@@ -929,8 +830,8 @@ function renderOverview() {
     result = '击球中';
     hint = '等球停下，再预演下一杆。';
   } else if (!full) {
-    result = '预演已简化';
-    hint = '对局开启完整辅助线后，才会显示进袋和停点预测。';
+    result = '精简视图';
+    hint = '切换到顶栏「完整轨迹」即可实时查看落点与动力学数据。';
   } else if (p) {
     const fh = p.firstHit;
     const cue = p.balls[0];
@@ -938,7 +839,7 @@ function renderOverview() {
     const pocket = target && S.table.pockets[target.on ? S.win?.pocket : target.pocket];
     if (!target) {
       result = '碰不到目标球';
-      hint = '移动瞄准线，对准想打的球。';
+      hint = '转动瞄准方向，对准想打的球。';
       tone = 'caution';
     } else if (!target.on) {
       result = `${target.name}预计进袋`;
@@ -947,7 +848,8 @@ function renderOverview() {
     } else {
       result = `${target.name}预计不进`;
       tone = 'caution';
-      hint = shift ? `向${shift > 0 ? '左' : '右'}微调约 ${Math.abs(shift * DEG).toFixed(2)}°，可进入${pocket?.name ?? '附近'}的进袋窗口。`
+      hint = shift
+        ? `向${shift > 0 ? '左' : '右'}微调约 ${Math.abs(shift * DEG).toFixed(2)}°，可进入${pocket?.name ?? '附近'}的进袋窗口。`
         : S.win ? '附近没有找到进袋线。可试着换力度或瞄向另一个袋。'
           : '正在检查附近有没有可进袋的方向…';
     }
@@ -956,10 +858,6 @@ function renderOverview() {
   }
   title.textContent = result;
   title.dataset.tone = tone;
-  const compact = $('compactForecast');
-  compact.hidden = !!inMatch() || !result;
-  compact.textContent = S.anim ? result : `预演：${result}`;
-  compact.dataset.tone = tone;
   $('shotNote').textContent = hint;
   $('shotKicker').textContent = S.anim ? '击球回放' : '本杆预演 · 不含出杆误差';
   $('shotStats').innerHTML = stats.map(([label, value]) => `<div><span>${label}</span><b>${value}</b></div>`).join('');
@@ -970,15 +868,17 @@ function renderOverview() {
 
 function renderHUD() {
   renderOverview();
+  renderAimHint();
+  syncCalledPocket();
+  $('foulChoiceBar').hidden = !(inMatch() && S.game.pendingFoulChoice && !isCpuTurn() && !S.game.over && !S.anim);
+  $('concedeBtn').hidden = !(inMatch() && !S.game.over && !isCpuTurn() && !S.anim && !S.cpu.busy);
   const disabled = !canAct();
-  for (const id of ['shootBtn', 'power', 'elev', 'hitCenter', 'aimLock', 'aimPrecision', 'elevReset']) $(id).disabled = disabled;
+  for (const id of ['shootBtn', 'power', 'elev', 'hitCenter', 'aimPrecision', 'elevReset']) $(id).disabled = disabled;
   $('powerRange').disabled = disabled || !!inMatch();
   $('undoBtn').disabled = disabled || !!inMatch() || !S.history.length;
   hp.setAttribute('aria-disabled', String(disabled));
   fineControls.forEach((button) => { button.disabled = disabled; });
 }
-
-// ---------------- 侧栏面板 ----------------
 
 function fmt(x, d = 2) {
   return Number.isFinite(x) ? x.toFixed(d) : '—';
@@ -1048,10 +948,29 @@ function renderResult() {
   $('result').innerHTML = rows.join('');
 }
 
+function landingEllipse() {
+  const ss = S.mc?.samples;
+  if (!ss) return null;
+  let pts = ss.filter((s) => s.target && !s.scratch);
+  let cond = true;
+  if (pts.length < 6) { pts = ss.filter((s) => !s.scratch); cond = false; }
+  if (pts.length < 6) return null;
+  const n = pts.length;
+  const mx = pts.reduce((a, s) => a + s.x, 0) / n, my = pts.reduce((a, s) => a + s.y, 0) / n;
+  let sxx = 0, syy = 0, sxy = 0;
+  for (const s of pts) { sxx += (s.x - mx) ** 2; syy += (s.y - my) ** 2; sxy += (s.x - mx) * (s.y - my); }
+  sxx /= n; syy /= n; sxy /= n;
+  const tr = sxx + syy, det = sxx * syy - sxy * sxy;
+  const disc = Math.sqrt(Math.max(0, (tr * tr) / 4 - det));
+  const l1 = tr / 2 + disc, l2 = Math.max(0, tr / 2 - disc);
+  const ang = Math.abs(sxy) < 1e-12 ? (sxx >= syy ? 0 : Math.PI / 2) : Math.atan2(l1 - sxx, sxy);
+  return { mx, my, a: Math.sqrt(l1), b: Math.sqrt(l2), ang, n, cond };
+}
+
 function renderMC() {
   const el = $('mcOut');
   const fh = S.pred?.firstHit;
-  if (aid() !== 'full') { el.innerHTML = '<div class="dim">对局中辅助线不是“完整”时不计算容错。</div>'; return; }
+  if (aid() !== 'full') { el.innerHTML = '<div class="dim">切换到顶栏「完整轨迹」后即可查看进袋窗口与容错模拟。</div>'; return; }
   if (!fh) { el.innerHTML = '<div class="dim">母球没有碰到目标球，无从计算</div>'; return; }
   const out = [];
   const tgt = S.balls[fh.obj].name;
@@ -1060,7 +979,7 @@ function renderMC() {
   const mm = (rad) => Math.abs(D * rad * 1000).toFixed(1);
   const deg = (rad) => Math.abs(rad * DEG).toFixed(2);
   const w = S.win;
-  out.push('<div class="sub">进袋窗口 <span class="dim">（只改瞄准方向，其他不变）</span></div>');
+  out.push('<div class="sub">进袋窗口 <span class="dim">（只改瞄准方向）</span></div>');
   if (!w) out.push('<div class="dim">计算中…</div>');
   else if (!w.found) out.push(`<div class="warn">瞄准方向左右 ${deg(w.half)}° 内都打不进${tgt}</div>`);
   else if (w.lo <= 0 && w.hi >= 0) {
@@ -1069,12 +988,11 @@ function renderMC() {
       `<div class="kv"><span>向左还能偏</span><b>${deg(w.hi)}°（假想球 ${mm(w.hi)} mm）</b></div>`,
       `<div class="kv"><span>向右还能偏</span><b>${deg(w.lo)}°（假想球 ${mm(w.lo)} mm）</b></div>`
     );
-    if (Math.min(-w.lo, w.hi) < w.width * 0.2) out.push(`<div class="warn">当前瞄准贴近窗口${-w.lo < w.hi ? '右' : '左'}边缘，往中间调更稳</div>`);
   } else {
     const shift = w.lo > 0 ? w.lo : w.hi;
     out.push(`<div class="warn">当前瞄准不进。向${shift > 0 ? '左' : '右'}调 ${deg(shift)}° 进入窗口，窗口宽 ${deg(w.width)}°</div>`);
   }
-  out.push('<div class="dim small">台面上的绿色区域：窗口两侧边界对应的目标球线路</div><div class="sep"></div>');
+  out.push('<div class="sep"></div>');
   if (S.noiseKey === 'off' || !S.mc) {
     out.push('<div class="dim">出杆误差模拟已关闭</div>');
     el.innerHTML = out.join('');
@@ -1082,7 +1000,7 @@ function renderMC() {
   }
   const n = NOISE_LEVELS[S.noiseKey];
   const ss = S.mc.samples, k = ss.length;
-  out.push(`<div class="sub">按“${n.name}”出杆误差重复 ${S.mc.N} 次</div>`, `<div class="dim small">误差标准差：瞄准 ${n.aimDeg}° · 击打点 ${n.tipMM} mm · 力度 ${n.speedPct}%</div>`);
+  out.push(`<div class="sub">按“${n.name}”出杆误差重复 ${S.mc.N} 次</div>`);
   if (!k) { out.push('<div class="dim">计算中…</div>'); el.innerHTML = out.join(''); return; }
   const pct = (c) => `${Math.round((100 * c) / k)}%`;
   const target = ss.filter((s) => s.target).length, scratch = ss.filter((s) => s.scratch).length;
@@ -1094,10 +1012,8 @@ function renderMC() {
   const e = landingEllipse();
   if (e) {
     out.push(`<div class="kv"><span>母球落点 90% 范围</span><b>约 ${(2 * 2.146 * e.a * 100).toFixed(0)} × ${(2 * 2.146 * e.b * 100).toFixed(0)} cm</b></div>`);
-    out.push(`<div class="dim small">白色椭圆：内圈约含一半落点，外圈约含九成${e.cond ? '（只统计目标球进袋的那些杆）' : '（进球样本太少，统计的是全部未落袋的杆）'}</div>`);
   }
   out.push(`<div class="kv dim"><span>样本</span><b>${k} / ${S.mc.N}${S.mc.done ? '' : ' …'}</b></div>`);
-  if (S.opts.landing !== 'region') out.push('<div class="legend"><i style="background:#78ff8c"></i>目标球进 <i style="background:#ffbe50"></i>未进 <i style="background:#ff5050"></i>母球落袋</div>');
   el.innerHTML = out.join('');
 }
 
@@ -1110,33 +1026,33 @@ function renderSolve() {
   const out = [];
   const [k, n] = sv.progress;
   if (!sv.done) out.push(`<div class="dim">搜索中 ${k} / ${n} 条候选线路…</div>`);
-  if (sv.sig !== ballsSig() || sv.shotSig !== shotSig()) out.push('<div class="warn">球的位置或出杆参数已改变，结果可能不再适用，可重新搜索</div>');
+  if (sv.sig !== ballsSig() || sv.shotSig !== shotSig()) out.push('<div class="warn">球位或杆法已变化，建议重新搜索</div>');
   const sols = sortedSols();
-  if (sv.done && !sols.length) out.push(`<div class="warn">${n ? '当前力度和旋转下没有找到可行线路。' : '没有几何上可行的线路（切角太大或路线不经过台面）。'}可以换力度、加塞或换目标球再试。</div>`);
+  if (sv.done && !sols.length) out.push('<div class="warn">当前力度和旋转下未找到可行一库线路。</div>');
   const items = sols.map((s, i) => {
     const sel = S.guide && S.guide.idx === i ? ' sel' : '';
     if (s.type === 'bank') {
-      const extra = [`目标球要比镜像线偏${s.dirShift > 0 ? '左' : '右'} ${Math.abs(s.dirShift * DEG).toFixed(1)}° 送出`, `切角 ${s.cutActual.toFixed(0)}°`];
-      if (s.scratch) extra.push('<span class="bad">母球会落袋</span>');
+      const extra = [`切角 ${s.cutActual.toFixed(0)}°`];
+      if (s.scratch) extra.push('<span class="bad">母球落袋</span>');
       return `<li class="sol${sel}" data-i="${i}"><div><b>翻${s.railName} → ${t.pockets[s.pocket].name}</b><span>容错 ${deg(s.width)}°</span></div><div class="dim small">${extra.join(' · ')}</div></li>`;
     }
-    const extra = [`比镜像点瞄准偏${s.aimShift > 0 ? '左' : '右'} ${Math.abs(s.aimShift * DEG).toFixed(2)}°`];
-    if (Number.isFinite(s.cut)) extra.push(`碰球切角 ${s.cut.toFixed(0)}°`);
-    if (s.targetPotted) extra.push(`<span class="ok">顺带打进${t.pockets[s.targetPocket].name}</span>`);
-    if (s.scratch) extra.push('<span class="bad">母球会落袋</span>');
+    const extra = [`偏镜像 ${Math.abs(s.aimShift * DEG).toFixed(2)}°`];
+    if (s.targetPotted) extra.push(`<span class="ok">顺带进${t.pockets[s.targetPocket].name}</span>`);
+    if (s.scratch) extra.push('<span class="bad">母球落袋</span>');
     return `<li class="sol${sel}" data-i="${i}"><div><b>吃${s.railName}解球</b><span>容错 ${deg(s.width)}°</span></div><div class="dim small">${extra.join(' · ')}</div></li>`;
   });
-  if (items.length) out.push(`<ol class="sols">${items.join('')}</ol><div class="dim small">点一条线路即把瞄准设到它的容错区间中点。黄色虚线是镜像法给出的几何线路，实线是物理模拟的真实线路。</div>`);
+  if (items.length) out.push(`<ol class="sols">${items.join('')}</ol>`);
   el.innerHTML = out.join('');
   el.querySelectorAll('li.sol').forEach((li) => li.addEventListener('click', () => selectSolution(+li.dataset.i)));
 }
 
-// ---------------- 击打点控件 ----------------
+// ---------------- 击打点微件 ----------------
 
-const HP = 78;
+const HP = 76;
 const hp = $('hitpoint');
 const hctx = hp.getContext('2d');
 let hitPointer = null;
+
 function drawHitPoint() {
   const dpr = window.devicePixelRatio || 1;
   const size = Math.round(hp.clientWidth * dpr);
@@ -1168,11 +1084,11 @@ function drawHitPoint() {
   hctx.arc(c, c, MISCUE_LIMIT * r, 0, Math.PI * 2);
   hctx.stroke();
   hctx.setLineDash([]);
-  hctx.fillStyle = '#1c7350';
+  hctx.fillStyle = '#c82020';
   hctx.strokeStyle = '#fff';
   hctx.lineWidth = 2;
   hctx.beginPath();
-  hctx.arc(c + S.side * r, c - S.height * r, 6, 0, Math.PI * 2);
+  hctx.arc(c + S.side * r, c - S.height * r, 5.8, 0, Math.PI * 2);
   hctx.fill();
   hctx.stroke();
 }
@@ -1199,6 +1115,7 @@ function setHitFromEvent(e) {
   const w = rect.width, c = w / 2, r = w * 0.44;
   setHit((e.clientX - rect.left - c) / r, -(e.clientY - rect.top - c) / r);
 }
+
 hp.addEventListener('pointerdown', (e) => {
   if (!canAct() || e.button !== 0 || hitPointer !== null) return;
   e.preventDefault();
@@ -1220,18 +1137,76 @@ const centerHit = () => { if (canAct()) setHit(0, 0); };
 hp.addEventListener('dblclick', centerHit);
 $('hitCenter').addEventListener('click', centerHit);
 
-// ---------------- 球台交互 ----------------
+// ---------------- 左侧拉杆蓄力交互 ----------------
 
-function eventPos(e) {
-  const rect = canvas.getBoundingClientRect();
-  return view.toTable(e.clientX - rect.left, e.clientY - rect.top);
+const powerTrack = $('powerTrack');
+let powerDrag = null;
+
+function setSpeedFromPullRatio(ratio) {
+  const norm = clamp((ratio - 0.08) / 0.92, 0, 1);
+  const pos = norm * 1000;
+  S.ballSpeed = posToSpeed(pos);
+  syncControls();
+  schedulePredict();
 }
+
+powerTrack.addEventListener('pointerdown', (e) => {
+  if (!canAct() || e.button !== 0) return;
+  e.preventDefault();
+  sound.unlock();
+  powerDrag = { id: e.pointerId, prevSpeed: S.ballSpeed, cancelled: false };
+  powerTrack.setPointerCapture(e.pointerId);
+  const rect = powerTrack.getBoundingClientRect();
+  const ratio = clamp((e.clientY - rect.top) / rect.height, 0, 1);
+  powerDrag.cancelled = ratio < 0.08;
+  if (!powerDrag.cancelled) {
+    setSpeedFromPullRatio(ratio);
+    scene3d.setPullback(ratio * 0.28);
+  } else {
+    scene3d.setPullback(0);
+  }
+});
+
+powerTrack.addEventListener('pointermove', (e) => {
+  if (!powerDrag || e.pointerId !== powerDrag.id) return;
+  const rect = powerTrack.getBoundingClientRect();
+  const ratio = clamp((e.clientY - rect.top) / rect.height, 0, 1);
+  powerDrag.cancelled = ratio < 0.08;
+  $('powerCancelZone').style.color = powerDrag.cancelled ? '#ff988a' : '';
+  if (!powerDrag.cancelled) {
+    setSpeedFromPullRatio(ratio);
+    scene3d.setPullback(ratio * 0.28);
+  } else {
+    scene3d.setPullback(0);
+  }
+});
+
+function endPowerDrag(e, abort = false) {
+  if (!powerDrag || e.pointerId !== powerDrag.id) return;
+  const shouldShoot = !abort && !powerDrag.cancelled;
+  const prev = powerDrag.prevSpeed;
+  powerDrag = null;
+  $('powerCancelZone').style.color = '';
+  scene3d.setPullback(0);
+  if (shouldShoot) {
+    shoot();
+  } else {
+    S.ballSpeed = prev;
+    syncControls();
+    schedulePredict();
+  }
+}
+powerTrack.addEventListener('pointerup', (e) => endPowerDrag(e, false));
+powerTrack.addEventListener('pointercancel', (e) => endPowerDrag(e, true));
+
+// ---------------- 3D 视口交互 ----------------
 
 function ballAt(x, y) {
   let best = -1, bd = Infinity;
   S.balls.forEach((b, i) => {
+    if (b.on === false) return;
     const d = Math.hypot(b.x - x, b.y - y);
-    if (d < S.table.R * 1.3 && d < bd) { bd = d; best = i; }
+    if (d < S.table.R * 1.45 && d < bd) { bd = d; best = i; }
   });
   return best;
 }
@@ -1255,89 +1230,143 @@ function aimAt(x, y) {
   schedulePredict();
 }
 
-canvas.addEventListener('pointermove', (e) => {
-  if (!view || S.anim) return;
-  const previousX = aimMouseX;
-  aimMouseX = e.pointerType === 'mouse' ? e.clientX : null;
-  const [x, y] = eventPos(e);
+let viewDrag = null;
+
+viewport.addEventListener('contextmenu', (e) => e.preventDefault());
+
+viewport.addEventListener('pointerdown', (e) => {
+  if (!S.table) return;
+  sound.unlock();
+  const acting = canAct();
+  const pt = acting ? scene3d.cameraRig.screenToTable(e.clientX, e.clientY, viewport, S.table) : null;
+
+  if (acting && e.button === 0 && pt) {
+    const i = ballAt(pt[0], pt[1]);
+    if (i >= 0 && canDrag(i) && (S.cameraMode === 'top' || i === 0 || !inMatch())) {
+      viewport.setPointerCapture(e.pointerId);
+      S.drag = { i, dx: pt[0] - S.balls[i].x, dy: pt[1] - S.balls[i].y, moved: false, before: snapshot() };
+      viewport.style.cursor = 'grabbing';
+      syncSceneAids();
+      return;
+    }
+  }
+
+  if (acting && S.cameraMode === 'top' && e.button === 0 && pt) {
+    aimAt(pt[0], pt[1]);
+  }
+
+  viewport.setPointerCapture(e.pointerId);
+  viewDrag = {
+    id: e.pointerId,
+    button: e.button,
+    x: e.clientX,
+    y: e.clientY,
+    moved: false,
+  };
+  viewport.style.cursor = 'grabbing';
+});
+
+viewport.addEventListener('pointermove', (e) => {
+  if (!S.table) return;
+
   if (S.drag) {
+    const pt = scene3d.cameraRig.screenToTable(e.clientX, e.clientY, viewport, S.table);
+    if (!pt) return;
     const i = S.drag.i;
-    let [cx, cy] = clampToTable(x - S.drag.dx, y - S.drag.dy);
+    let [cx, cy] = clampToTable(pt[0] - S.drag.dx, pt[1] - S.drag.dy);
     if (inMatch()) [cx, cy] = clampToRegion(S.game.ballInHand, S.table, cx, cy);
     const R = S.table.R;
-    if (S.balls.every((b, k) => k === i || Math.hypot(b.x - cx, b.y - cy) >= 2 * R)) {
+    if (S.balls.every((b, k) => k === i || b.on === false || Math.hypot(b.x - cx, b.y - cy) >= 2 * R)) {
       S.balls[i] = { ...S.balls[i], x: cx, y: cy };
       S.drag.moved = true;
       schedulePredict();
     }
     return;
   }
-  if (S.precision === 'shift' && !e.shiftKey) setAimPrecision(null);
-  if (aimMouseX !== null && canAct() && !e.buttons && (S.precision || e.shiftKey)) {
-    if (!S.precision) setAimPrecision('shift');
-    const delta = previousX === null ? 0 : aimMouseX - previousX;
-    if (delta) {
-      S.aim -= delta * FINE_AIM_PER_PX;
+
+  if (viewDrag && e.pointerId === viewDrag.id) {
+    const dx = e.clientX - viewDrag.x;
+    const dy = e.clientY - viewDrag.y;
+    viewDrag.x = e.clientX;
+    viewDrag.y = e.clientY;
+    if (Math.hypot(dx, dy) > 1.5) viewDrag.moved = true;
+
+    const camMode = activeCameraMode();
+    if (!canAct()) {
+      if (camMode === 'orbit') scene3d.cameraRig.adjustOrbit(dx * 0.0065, dy * 0.0048, 0);
+      else if (camMode === 'follow') scene3d.cameraRig.adjustFollow(dx * 0.0065, dy * 0.0048, 0);
+      return;
+    }
+
+    const fine = e.shiftKey || S.precision;
+    if (S.cameraMode === 'fp') {
+      const sens = fine ? 0.00028 : 0.0044;
+      S.aim -= dx * sens;
+      if (!fine) scene3d.cameraRig.adjustFp(dy * 0.0032, 0);
       updateAimOut();
       schedulePredict();
+    } else if (S.cameraMode === 'orbit') {
+      if (viewDrag.button === 2 || e.shiftKey) {
+        const sens = e.shiftKey ? 0.00035 : 0.0044;
+        S.aim -= dx * sens;
+        updateAimOut();
+        schedulePredict();
+      } else {
+        scene3d.cameraRig.adjustOrbit(dx * 0.0065, dy * 0.0048, 0);
+      }
+    } else if (S.cameraMode === 'top') {
+      const pt = scene3d.cameraRig.screenToTable(e.clientX, e.clientY, viewport, S.table);
+      if (pt) aimAt(pt[0], pt[1]);
     }
     return;
   }
-  const hb = ballAt(x, y);
-  if (hb !== S.hoverBall) { S.hoverBall = hb; draw(); }
-  canvas.style.cursor = hb >= 0 && canDrag(hb) ? 'grab' : !canAct() ? 'default' : S.locked ? 'default' : 'crosshair';
-  if (!S.locked && canAct()) aimAt(x, y);
-});
 
-canvas.addEventListener('pointerleave', () => {
-  aimMouseX = null;
-  S.hoverBall = -1;
-  draw();
-});
-
-canvas.addEventListener('pointerdown', (e) => {
-  if (!view || !canAct() || e.button !== 0) return;
-  if (S.precision || (e.pointerType === 'mouse' && e.shiftKey)) {
-    setAimPrecision(e.shiftKey ? 'shift' : null);
-    return;
-  }
-  const [x, y] = eventPos(e);
-  const i = ballAt(x, y);
-  if (i >= 0 && canDrag(i)) {
-    canvas.setPointerCapture(e.pointerId);
-    S.drag = { i, dx: x - S.balls[i].x, dy: y - S.balls[i].y, moved: false, before: snapshot() };
-    canvas.style.cursor = 'grabbing';
-    return;
-  }
-  if (e.pointerType !== 'mouse' || !S.locked) {
-    aimAt(x, y);
-    S.locked = true;
+  // Hover 球位高亮
+  if (canAct()) {
+    const pt = scene3d.cameraRig.screenToTable(e.clientX, e.clientY, viewport, S.table);
+    const hb = pt ? ballAt(pt[0], pt[1]) : -1;
+    if (hb !== S.hoverBall) {
+      S.hoverBall = hb;
+      syncSceneAids();
+    }
+    viewport.style.cursor = hb >= 0 && canDrag(hb) ? 'grab' : S.cameraMode === 'top' ? 'crosshair' : 'ew-resize';
   } else {
-    S.locked = false;
-    aimAt(x, y);
+    viewport.style.cursor = activeCameraMode() === 'top' ? 'default' : 'grab';
   }
-  updateAimOut();
-  draw();
 });
 
-canvas.addEventListener('pointerup', () => {
-  if (!S.drag) return;
-  if (S.drag.moved && !inMatch()) { S.history.push(S.drag.before); S.message = ''; }
-  S.drag = null;
-  canvas.style.cursor = 'grab';
-  schedulePredict();
-});
+function releasePointer(e) {
+  if (S.drag) {
+    if (S.drag.moved && !inMatch()) { S.history.push(S.drag.before); S.message = ''; }
+    S.drag = null;
+    viewport.style.cursor = 'grab';
+    schedulePredict();
+    syncSceneAids();
+  }
+  if (viewDrag && e.pointerId === viewDrag.id) {
+    viewDrag = null;
+    viewport.style.cursor = S.cameraMode === 'top' ? 'crosshair' : 'ew-resize';
+  }
+}
+viewport.addEventListener('pointerup', releasePointer);
+viewport.addEventListener('pointercancel', releasePointer);
 
-canvas.addEventListener('dblclick', (e) => {
-  if (S.anim || inMatch()) return;
-  const [x, y] = eventPos(e);
-  const i = ballAt(x, y);
+viewport.addEventListener('wheel', (e) => {
+  e.preventDefault();
+  scene3d.cameraRig.zoom(e.deltaY);
+}, { passive: false });
+
+viewport.addEventListener('dblclick', (e) => {
+  if (S.anim || inMatch() || S.cameraMode !== 'top') return;
+  const pt = scene3d.cameraRig.screenToTable(e.clientX, e.clientY, viewport, S.table);
+  if (!pt) return;
+  const i = ballAt(pt[0], pt[1]);
   if (i > 0) {
     pushHistory();
     S.balls.splice(i, 1);
     S.hoverBall = -1;
   } else if (i < 0) {
-    const [cx, cy] = clampToTable(x, y);
+    const [cx, cy] = clampToTable(pt[0], pt[1]);
     if (S.balls.every((b) => Math.hypot(b.x - cx, b.y - cy) >= 2 * S.table.R)) {
       pushHistory();
       S.balls.push(fullBall(newObjectBall(S.tableKey, S.balls, cx, cy)));
@@ -1347,11 +1376,20 @@ canvas.addEventListener('dblclick', (e) => {
   schedulePredict();
 });
 
+// ---------------- 快捷键 ----------------
+
 window.addEventListener('keydown', (e) => {
   if ($('matchDialog').open) return;
   const tag = e.target.tagName;
   if (tag === 'SELECT' || tag === 'INPUT' || (e.key === ' ' && ['BUTTON', 'SUMMARY'].includes(tag))) return;
+  if (e.key === '1') { setCameraMode('fp'); return; }
+  if (e.key === '2') { setCameraMode('top'); return; }
+  if (e.key === '3') { setCameraMode('orbit'); return; }
+  if (e.key === 'l' || e.key === 'L') { toggleDrawer(); return; }
+  if (e.key === 'm' || e.key === 'M') { toggleMute(); return; }
+  if (e.key === 'g' || e.key === 'G') { cycleAid(); return; }
   if (!canAct() && e.key !== 'z') return;
+
   const big = e.shiftKey;
   let handled = true;
   let pos = speedToPos(S.ballSpeed);
@@ -1366,8 +1404,9 @@ window.addEventListener('keydown', (e) => {
     case 'a': case 'A': adjustStroke('side', -0.05); break;
     case 'd': case 'D': adjustStroke('side', 0.05); break;
     case 'Escape':
-      if (S.precision) setAimPrecision(null);
-      else S.locked = !S.locked;
+      if (S.precision) setAimPrecision(false);
+      else if (S.drawerOpen) toggleDrawer(false);
+      else handled = false;
       break;
     case 'z': case 'Z': if (e.ctrlKey || e.metaKey) undo(); else handled = false; break;
     default: handled = false;
@@ -1379,61 +1418,95 @@ window.addEventListener('keydown', (e) => {
   }
 });
 
-window.addEventListener('keyup', (e) => {
-  if (e.key === 'Shift' && !e.shiftKey && S.precision === 'shift') setAimPrecision(null);
-});
-window.addEventListener('blur', () => {
-  aimMouseX = null;
-  if (S.precision) setAimPrecision(null);
-});
+// ---------------- 控件绑定 ----------------
 
-// ---------------- 控件 ----------------
+function setCameraMode(mode) {
+  S.cameraMode = mode;
+  document.querySelectorAll('#camSeg button').forEach((b) => b.classList.toggle('on', b.dataset.cam === mode));
+  renderAimHint();
+}
 
-function setAimPrecision(mode) {
-  S.precision = mode;
-  S.locked = true;
-  canvas.style.cursor = mode ? 'ew-resize' : 'default';
-  if (mode) S.hoverBall = -1;
-  updateAimOut();
+function syncAidPills() {
+  const cur = aid();
+  document.querySelectorAll('#aidSeg button').forEach((b) => b.classList.toggle('on', b.dataset.aid === cur));
+}
+
+function setAidMode(level) {
+  if (inMatch()) S.match.aid = level;
+  else S.practiceAid = level;
+  syncAidPills();
+  predict();
+  renderMC();
+  syncSceneAids();
+}
+
+function cycleAid() {
+  const order = ['none', 'basic', 'full'];
+  const next = order[(order.indexOf(aid()) + 1) % order.length];
+  setAidMode(next);
+}
+
+function toggleMute() {
+  const next = !sound.isMuted();
+  sound.setMuted(next);
+  $('muteBtn').textContent = next ? '🔇' : '🔊';
+  $('muteBtn').setAttribute('aria-pressed', String(next));
+}
+
+function toggleDrawer(force = null) {
+  S.drawerOpen = force !== null ? force : !S.drawerOpen;
+  $('labDrawer').hidden = !S.drawerOpen;
+  $('labToggle').classList.toggle('on', S.drawerOpen);
+  $('labToggle').setAttribute('aria-expanded', String(S.drawerOpen));
+  if (S.drawerOpen && S.tab === 'tol') requestMC();
+}
+
+function setAimPrecision(on) {
+  S.precision = !!on;
+  $('aimPrecision').classList.toggle('on', S.precision);
+  $('aimPrecision').setAttribute('aria-pressed', String(S.precision));
+  renderAimHint();
 }
 
 function renderAimHint() {
   const hint = $('stageHint');
-  hint.classList.toggle('is-precision', !!S.precision);
-  const message = S.precision === 'shift' ? '左右移动精瞄 · 松开 Shift 锁定'
-    : S.precision ? '左右移动精瞄 · 单击球台锁定'
-      : inMatch() ? '轮到你时瞄准，选好力度再击球。'
-        : matchMedia('(pointer: coarse)').matches ? '轻点台面瞄准，拖动球可以重新摆放。'
-          : '移动鼠标瞄准，按住 Shift 可精调。';
-  if (hint.textContent !== message) hint.textContent = message;
+  hint.classList.toggle('is-precision', S.precision);
+  let msg;
+  if (!canAct()) msg = '拖动可自由调整观察视角 · 滚轮缩放 · 1/2/3 切换视角';
+  else if (S.precision) msg = '精瞄已开启 · 拖动水平微调或用 ←/→ 方向键';
+  else if (S.cameraMode === 'fp') msg = '左右拖动瞄准 · 上下调视角 · 左侧拉杆或空格击球';
+  else if (S.cameraMode === 'top') msg = inMatch() ? '点击或拖动台面瞄准' : '点击台面瞄准 · 拖动球摆位 · 双击加删球';
+  else msg = '左键环视球台 · 右键或 Shift+拖动调整瞄准';
+  if (hint.textContent !== msg) hint.textContent = msg;
 }
 
 function updateAimOut() {
   let a = S.aim * DEG;
   a = ((a % 360) + 360) % 360;
   $('aimOut').textContent = `${(Number(a.toFixed(2)) % 360).toFixed(2)}°`;
-  $('aimLock').textContent = S.locked ? '已锁定' : '跟随鼠标';
-  $('aimLock').classList.toggle('on', S.locked);
-  $('aimLock').setAttribute('aria-pressed', String(S.locked));
-  $('aimPrecision').classList.toggle('on', !!S.precision);
-  $('aimPrecision').setAttribute('aria-pressed', String(!!S.precision));
   renderAimHint();
 }
 
 function syncControls() {
   const v = S.ballSpeed;
-  $('power').value = speedToPos(v);
+  const pos = speedToPos(v);
+  const ratio = 0.08 + 0.92 * (pos / 1000);
+  $('powerFill').style.height = (0.90 * (pos / 1000) * 100).toFixed(1) + '%';
+  $('powerKnob').style.top = (ratio * 100).toFixed(1) + '%';
+  $('powerTrack').setAttribute('aria-valuemax', String(speedLimit()));
+  $('powerTrack').setAttribute('aria-valuenow', v.toFixed(2));
+  $('power').value = pos;
   $('powerOut').textContent = `${v.toFixed(2)} m/s`;
-  $('powerRange').value = breakPower() ? 'break' : 'normal';
   $('powerClass').textContent = speedClass(v);
+
   const roll = ((5 / 7) * v) ** 2 / (2 * S.phys.mu_r * G);
-  $('powerDesc').textContent = `中杆初速上限 ${speedLimit()} m/s。台呢阻力 μr = ${S.phys.mu_r}。` + (v >= 3 || S.elev >= 15
-    ? '重击、强撞库和高仰角的预测仅供参考。'
-    : `平杆中击进入滚动后，不碰球和库边约再滚 ${roll.toFixed(1)} m。`);
-  $('power').setAttribute('aria-valuetext', `${v.toFixed(2)} 米每秒`);
+  $('powerRange').value = breakPower() ? 'break' : 'normal';
+  $('powerDesc').textContent = v >= 3 || S.elev >= 15
+    ? `中杆初速上限 ${speedLimit()} m/s`
+    : `进入滚动后约再滚 ${roll.toFixed(1)} m`;
   $('elev').value = S.elev;
   $('elevOut').textContent = `${S.elev.toFixed(1)}°`;
-  const extra = [S.elev > 0 ? `抬杆尾 ${S.elev.toFixed(1)}°` : '', breakPower() ? '开球力度' : ''].filter(Boolean);
+  const extra = [S.elev > 0 ? `抬杆 ${S.elev.toFixed(1)}°` : '', breakPower() ? '开球力度' : ''].filter(Boolean);
   $('strokeBadge').textContent = extra.join(' · ');
   $('strokeBadge').hidden = !extra.length;
   updateAimOut();
@@ -1441,10 +1514,8 @@ function syncControls() {
 
 function adjustStroke(key, step) {
   if (!canAct()) return;
-  if (key === 'aim') {
-    S.aim += step / DEG;
-    S.locked = true;
-  } else if (key === 'elev') S.elev = clamp(S.elev + step, 0, 35);
+  if (key === 'aim') S.aim += step / DEG;
+  else if (key === 'elev') S.elev = clamp(S.elev + step, 0, 35);
   else if (key === 'power') S.ballSpeed = clamp(S.ballSpeed + step, V_MIN, speedLimit());
   else {
     const other = key === 'side' ? S.height : S.side;
@@ -1466,10 +1537,67 @@ function setTab(name, { refresh = true } = {}) {
   document.querySelectorAll('.pane').forEach((p) => { p.hidden = p.id !== 'tab-' + name; });
   if (!refresh || previous === name) return;
   if (S.pred && !S.anim && (name === 'tol' || previous === 'tol')) requestMC();
-  draw();
+  syncSceneAids();
 }
 
-$('power').addEventListener('input', (e) => { if (!canAct()) return; S.ballSpeed = posToSpeed(+e.target.value); syncControls(); schedulePredict(); });
+document.querySelectorAll('#tableSeg button').forEach((b) => b.addEventListener('click', () => {
+  const key = b.dataset.table;
+  if (inMatch()) {
+    openMatchSetup(key);
+    return;
+  }
+  if (key !== S.tableKey) {
+    setTable(key);
+    syncControls();
+  }
+}));
+document.querySelectorAll('#modeSeg button').forEach((b) => b.addEventListener('click', () => setMode(b.dataset.mode)));
+document.querySelectorAll('#camSeg button').forEach((b) => b.addEventListener('click', () => setCameraMode(b.dataset.cam)));
+document.querySelectorAll('#aidSeg button').forEach((b) => b.addEventListener('click', () => setAidMode(b.dataset.aid)));
+$('muteBtn').addEventListener('click', toggleMute);
+$('labToggle').addEventListener('click', () => toggleDrawer());
+$('labClose').addEventListener('click', () => toggleDrawer(false));
+
+$('aimPrecision').addEventListener('click', () => setAimPrecision(!S.precision));
+$('shootBtn').addEventListener('click', shoot);
+$('undoBtn').addEventListener('click', undo);
+$('resetBtn').addEventListener('click', () => (inMatch() ? openMatchSetup() : setLayout(S.layoutKey)));
+$('calledPocketSel').addEventListener('change', (e) => {
+  S.calledPocket = +e.target.value;
+  S.calledPocketManual = true;
+  syncSceneAids();
+});
+$('concedeBtn').addEventListener('click', () => {
+  if (!inMatch() || S.game.over || isCpuTurn() || S.anim) return;
+  concedeFrame(S.game, S.game.turn);
+  if (S.game.winner >= 0) S.series.wins[S.game.winner]++;
+  renderScoreboard();
+  renderMatchLog();
+  showGameOver();
+  renderHUD();
+});
+$('foulPlaySelf').addEventListener('click', () => {
+  if (!inMatch()) return;
+  S.game.pendingFoulChoice = false;
+  renderHUD();
+});
+$('foulPassBack').addEventListener('click', () => {
+  if (!inMatch() || !S.game.pendingFoulChoice) return;
+  passTurnBack(S.game);
+  renderScoreboard();
+  renderMatchLog();
+  predict();
+  if (isCpuTurn()) cpuTurn();
+});
+$('layoutSel').addEventListener('change', (e) => setLayout(e.target.value));
+$('playback').addEventListener('change', (e) => { S.playback = +e.target.value; });
+
+$('power').addEventListener('input', (e) => {
+  if (!canAct()) return;
+  S.ballSpeed = posToSpeed(+e.target.value);
+  syncControls();
+  schedulePredict();
+});
 $('powerRange').addEventListener('change', (e) => {
   if (!canAct() || inMatch()) return;
   S.powerRange = e.target.value;
@@ -1477,24 +1605,15 @@ $('powerRange').addEventListener('change', (e) => {
   syncControls();
   schedulePredict();
 });
-$('elev').addEventListener('input', (e) => { if (!canAct()) return; S.elev = +e.target.value; syncControls(); schedulePredict(); });
-$('elevReset').addEventListener('click', () => adjustStroke('elev', -S.elev));
-$('aimLock').addEventListener('click', () => {
-  if (S.precision) setAimPrecision(null);
-  else { S.locked = !S.locked; updateAimOut(); }
-});
-$('aimPrecision').addEventListener('click', () => setAimPrecision(S.precision ? null : 'toggle'));
-$('shootBtn').addEventListener('click', shoot);
-$('undoBtn').addEventListener('click', undo);
-$('resetBtn').addEventListener('click', () => (inMatch() ? openMatchSetup() : setLayout(S.layoutKey)));
-$('tableSel').addEventListener('change', (e) => {
-  if (inMatch()) return;
-  setTable(e.target.value);
+$('elev').addEventListener('input', (e) => {
+  if (!canAct()) return;
+  S.elev = +e.target.value;
   syncControls();
+  schedulePredict();
 });
-$('layoutSel').addEventListener('change', (e) => setLayout(e.target.value));
-$('noiseSel').addEventListener('change', (e) => { S.noiseKey = e.target.value; requestMC(); renderMC(); renderHUD(); draw(); });
-$('playback').addEventListener('change', (e) => { S.playback = +e.target.value; });
+$('elevReset').addEventListener('click', () => adjustStroke('elev', -S.elev));
+
+$('noiseSel').addEventListener('change', (e) => { S.noiseKey = e.target.value; requestMC(); renderMC(); renderHUD(); syncSceneAids(); });
 $('startMatch').addEventListener('click', () => {
   const key = $('matchTableSel').value;
   $('matchDialog').close();
@@ -1509,18 +1628,12 @@ $('startMatch').addEventListener('click', () => {
 });
 $('oppSel').addEventListener('change', updateMatchSetup);
 $('matchTableSel').addEventListener('change', updateMatchSetup);
-$('matchConfigBtn').addEventListener('click', openMatchSetup);
-$('settingsLink').addEventListener('click', () => {
-  setTab('settings');
-  document.querySelector('[data-tab="settings"]').focus({ preventScroll: true });
-  document.querySelector('.side').scrollIntoView({ block: 'nearest' });
-});
+$('matchConfigBtn').addEventListener('click', () => openMatchSetup());
 $('physicsDetails').addEventListener('toggle', renderResult);
 $('tryLine').addEventListener('click', () => {
   if (predPending || !canAct() || !aimCorrection()) return;
   S.aim += (S.win.lo + S.win.hi) / 2;
-  setAimPrecision(null);
-  $('shootBtn').focus({ preventScroll: true });
+  setAimPrecision(false);
   schedulePredict();
 });
 $('compareSave').addEventListener('click', () => {
@@ -1530,21 +1643,18 @@ $('compareSave').addEventListener('click', () => {
   if (!point?.on) return;
   S.comparison = { setup: setupSig(), x: point.x, y: point.y };
   renderComparison(S.pred);
-  $('compareClear').focus({ preventScroll: true });
-  draw();
+  syncSceneAids();
 });
 $('compareClear').addEventListener('click', () => {
   S.comparison = null;
   renderComparison(S.pred);
-  $('compareSave').focus({ preventScroll: true });
-  draw();
+  syncSceneAids();
 });
+
 const fineControls = document.querySelectorAll('[data-adjust]');
 fineControls.forEach((button) => {
-  button.title = button.getAttribute('aria-label');
   button.addEventListener('click', () => adjustStroke(button.dataset.adjust, +button.dataset.step));
 });
-document.querySelectorAll('#modeSeg button').forEach((b) => b.addEventListener('click', () => setMode(b.dataset.mode)));
 document.querySelectorAll('#tabs button').forEach((b) => b.addEventListener('click', () => setTab(b.dataset.tab)));
 document.querySelectorAll('#clothSeg button').forEach((b) => b.addEventListener('click', () => {
   S.cloth = b.dataset.cloth;
@@ -1557,13 +1667,25 @@ document.querySelectorAll('#clothSeg button').forEach((b) => b.addEventListener(
 for (const k of ['allPaths', 'ghost', 'window']) {
   const el = $('opt_' + k);
   el.checked = S.opts[k];
-  el.addEventListener('change', () => { S.opts[k] = el.checked; draw(); });
+  el.addEventListener('change', () => { S.opts[k] = el.checked; syncSceneAids(); });
 }
 $('landingSel').value = S.opts.landing;
-$('landingSel').addEventListener('change', (e) => { S.opts.landing = e.target.value; renderMC(); draw(); });
+$('landingSel').addEventListener('change', (e) => { S.opts.landing = e.target.value; renderMC(); syncSceneAids(); });
 $('bankBtn').addEventListener('click', () => startSolve('bank'));
 $('kickBtn').addEventListener('click', () => startSolve('kick'));
-$('targetSel').addEventListener('change', () => { S.solve = null; S.guide = null; renderSolve(); draw(); });
+$('targetSel').addEventListener('change', () => { S.solve = null; S.guide = null; renderSolve(); syncSceneAids(); });
+
+// Safari light-dismiss <dialog closedby="any"> 渐进增强兜底
+if (!('closedBy' in HTMLDialogElement.prototype)) {
+  const dlg = $('matchDialog');
+  const outside = (e) => {
+    const r = dlg.getBoundingClientRect();
+    return e.clientX < r.left || e.clientX > r.right || e.clientY < r.top || e.clientY > r.bottom;
+  };
+  let pressedOutside = false;
+  dlg.addEventListener('pointerdown', (e) => { pressedOutside = outside(e); });
+  dlg.addEventListener('pointerup', (e) => { if (pressedOutside && outside(e)) dlg.close(); });
+}
 
 const PARAMS = [
   ['mu_s', '滑动摩擦 μs', 0.005, 0.005, 1],
@@ -1617,28 +1739,49 @@ function buildParamPanel() {
   box.appendChild(btn);
 }
 
-// ---------------- 尺寸 ----------------
+// ---------------- 视口尺寸与主渲染循环 ----------------
 
-function resize() {
-  if (!S.table) return;
-  const wrap = $('tableWrap');
-  const probe = makeView(S.table, 100);
-  const reserve = 154;
-  const top = wrap.getBoundingClientRect().top + window.scrollY;
-  const maxH = window.innerHeight - top - reserve;
-  const cssW = Math.min(wrap.clientWidth, Math.max(240, maxH) / probe.aspect);
-  if (cssW <= 0) return;
-  view = makeView(S.table, cssW);
-  const dpr = window.devicePixelRatio || 1;
-  canvas.width = Math.round(view.cssW * dpr);
-  canvas.height = Math.round(view.cssH * dpr);
-  canvas.style.width = view.cssW + 'px';
-  canvas.style.height = view.cssH + 'px';
+function resizeViewport() {
+  const w = viewport.clientWidth;
+  const h = viewport.clientHeight;
+  if (w > 0 && h > 0) scene3d.resize(w, h);
   drawHitPoint();
-  draw();
 }
-new ResizeObserver(resize).observe($('tableWrap'));
-window.addEventListener('resize', resize);
+new ResizeObserver(resizeViewport).observe($('stage3d'));
+window.addEventListener('resize', resizeViewport);
+
+function tick(now) {
+  if (S.anim) stepAnimation(now);
+  scene3d.renderFrame(now, {
+    balls: S.balls,
+    aim: S.aim,
+    side: S.side,
+    height: S.height,
+    elev: S.elev,
+    isAnim: !!S.anim,
+    animRes: S.anim?.res ?? null,
+    animT: S.anim?.t ?? 0,
+    drag: !!S.drag,
+    matchOver: !!(inMatch() && S.game.over),
+    hideCue: isCpuTurn() || S.cpu.busy,
+    cameraMode: activeCameraMode(),
+    aidLevel: aid(),
+    table: S.table,
+    pred: S.anim ? S.anim.res : S.pred,
+    opts: S.opts,
+    hoverBall: S.hoverBall,
+    canDragHover: S.hoverBall >= 0 && canDrag(S.hoverBall),
+    ballInHand: inMatch() && S.game.ballInHand && !isCpuTurn() && !S.game.over ? S.game.ballInHand : null,
+    win: S.win,
+    mc: S.mc,
+    tab: S.tab,
+    landingEllipse: landingEllipse(),
+    guide: S.guide && S.guide.sig === ballsSig() ? S.guide : null,
+    comparison: comparisonForSetup(),
+    calledPocket: isHumanOnEight() ? S.calledPocket : -1,
+  });
+  requestAnimationFrame(tick);
+}
 
 setInterval(() => {
   const el = $('status');
@@ -1651,8 +1794,6 @@ setInterval(() => {
   el.hidden = !txt;
 }, 120);
 
-window.cuelab = { S, predict, startMatch, setMode, cpuTurn };
-
 function fillLevelSelects() {
   const lv = LEVEL_ORDER.map((k) => [k, NOISE_LEVELS[k]]);
   const desc = (n) => `瞄准 ${n.aimDeg}° · 击打点 ${n.tipMM} mm · 力度 ${n.speedPct}%`;
@@ -1662,11 +1803,15 @@ function fillLevelSelects() {
     '<option value="human">本地双人</option>' +
     ['elite', 'pro'].map((k) => `<option value="watch-${k}">观战：电脑对电脑（${NOISE_LEVELS[k].name}）</option>`).join('');
   $('oppSel').value = 'cpu-club';
-  $('humanNoiseSel').innerHTML = '<option value="off">无（按你瞄的精确出杆）</option>' + lv.map(([k, n]) => `<option value="${k}">${n.name}</option>`).join('');
+  $('humanNoiseSel').innerHTML = '<option value="off">无（按瞄准精确出杆）</option>' + lv.map(([k, n]) => `<option value="${k}">${n.name}</option>`).join('');
 }
+
+window.cuelab = { S, predict, startMatch, setMode, setTable, setCameraMode, setAidMode, shoot, cpuTurn, scene3d };
 
 fillLevelSelects();
 setTable(S.tableKey);
 updateModeUI();
 setTab('detail');
 syncControls();
+resizeViewport();
+requestAnimationFrame(tick);

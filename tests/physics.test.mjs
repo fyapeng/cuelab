@@ -3,7 +3,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { TABLES, DEFAULT_PHYS, G } from '../src/physics/presets.js';
 import { buildTable } from '../src/physics/table.js';
-import { simulate, advanceBall, ballMode, collideCushion, MODE } from '../src/physics/sim.js';
+import { simulate, advanceBall, ballMode, collideCushion, collideClusterHertz, MODE } from '../src/physics/sim.js';
 import { strike } from '../src/physics/cue.js';
 
 const table = buildTable(TABLES.pool);
@@ -208,4 +208,40 @@ test('进袋窗口：直线送角袋的窗口包含当前瞄准，且宽度为�
   const w = potWindow(balls, table, base, { aim: ang, speed: 2.5, side: 0, height: 0, elev: 0 }, 1, 3, 0.4 - 2 * R);
   assert.ok(w.found && w.lo < 0 && w.hi > 0, JSON.stringify(w));
   assert.ok(w.width * 180 / Math.PI < 3);
+});
+
+test('高速撞库恢复系数衰减', () => {
+  const noFric = { ...base, mu_cushion: 0 };
+  const slow = ball('c', 1.0, table.W - R - 0.001, { vy: 1.0 });
+  collideCushion(slow, 0, -1, R, table.m, noFric, 0);
+  const ratioSlow = -slow.vy / 1.0;
+  near(ratioSlow, base.e_cushion, 1e-6, '慢速撞库维持标称恢复系数');
+
+  const fast = ball('c', 1.0, table.W - R - 0.001, { vy: 6.0 });
+  collideCushion(fast, 0, -1, R, table.m, noFric, 0);
+  const ratioFast = -fast.vy / 6.0;
+  assert.ok(ratioFast > 0 && ratioFast < ratioSlow, `高速反弹比 ${ratioFast} 应低于慢速 ${ratioSlow}`);
+
+  const realSlow = ball('c', 1.0, table.W - R - 0.001, { vy: 1.0, wx: -1.0 / R });
+  collideCushion(realSlow, 0, -1, R, table.m, base, table.sinPhi);
+  const realFast = ball('c', 1.0, table.W - R - 0.001, { vy: 6.0, wx: -6.0 / R });
+  collideCushion(realFast, 0, -1, R, table.m, base, table.sinPhi);
+  assert.ok(-realFast.vy / 6.0 < -realSlow.vy / 1.0, '含库边摩擦与接触高度的高速反弹比仍应低于慢速');
+});
+
+test('紧贴球堆赫兹碰撞保持左右对称且不增加动能', () => {
+  const t8 = buildTable(TABLES.eight);
+  const P8 = DEFAULT_PHYS.eight;
+  const bs = LAYOUTS.eight.rack15.make(t8).map(full);
+  const apex = bs[1];
+  bs[0] = { ...bs[0], x: apex.x - 2 * t8.R, y: apex.y, vx: 9.0, vy: 0 };
+  const ke = (arr) => arr.reduce((s, b) => s + 0.5 * t8.m * (b.vx ** 2 + b.vy ** 2), 0);
+  const keBefore = ke(bs);
+  const cluster = bs.map((_, i) => i);
+  const res = collideClusterHertz(bs, cluster, 0, 1, t8.R, t8.m, P8, t8);
+  assert.ok(res && ke(bs) <= keBefore + 1e-9, '球堆赫兹求解不应增加平动动能');
+  const b9 = bs[2], b2 = bs[3];
+  assert.ok(Math.hypot(b9.vx, b9.vy) > 0.5 && Math.hypot(b2.vx, b2.vy) > 0.5, '二排两侧球应获得对称冲击波速度');
+  near(b9.vx, b2.vx, 1e-6, '二排两侧球 x 分速对称');
+  near(b9.vy, -b2.vy, 1e-6, '二排两侧球 y 分速相反对称');
 });

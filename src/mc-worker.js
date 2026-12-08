@@ -42,8 +42,18 @@ function runAI(job) {
     inRegion: job.region ? (x, y) => inRegion(job.region, table, x, y) : null,
     gameKind: job.gameKind,
     phase: job.phase,
+    breakShot: job.breakShot,
     snookerOpening: job.snookerOpening,
     prefer147: job.prefer147,
+    myScore: job.myScore,
+    oppScore: job.oppScore,
+    remaining: job.remaining,
+    snookerDeficit: job.snookerDeficit,
+    snookersNeeded: job.snookersNeeded,
+    oppFouls: job.oppFouls,
+    nineIndex: job.nineIndex,
+    oppOnEight: job.oppOnEight,
+    canPassBack: job.canPassBack,
     seed: job.seed,
   });
   self.postMessage({ kind: 'ai', id: job.id, plan, ms: performance.now() - t0 });

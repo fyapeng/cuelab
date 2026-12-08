@@ -73,12 +73,12 @@ export const LAYOUTS = {
     rack15: {
       name: '中八开球',
       make: (t) => {
-        const d = 2 * t.R + 0.0002;
+        const d = 2 * t.R + 0.00001;
         // 第三排中间为 8 号球，底排两角一花一全
         const order = [1, 9, 2, 10, 8, 3, 11, 4, 12, 5, 13, 6, 14, 7, 15];
         let k = 0;
         const balls = triangle((3 * t.L) / 4, t.W / 2, [1, 2, 3, 4, 5], d, (r, i, x, y) => poolBall(order[k++], x, y));
-        return [cueBall(t.L / 4 - 0.1, t.W / 2 + 0.12), ...balls];
+        return [cueBall(t.L / 4 - 0.02, t.W / 2 + 0.32), ...balls];
       },
     },
   },
@@ -94,11 +94,11 @@ export const LAYOUTS = {
     rack9: {
       name: '九球开球',
       make: (t) => {
-        const d = 2 * t.R + 0.0002;
+        const d = 2 * t.R + 0.00001;
         const order = [1, 2, 3, 4, 9, 5, 6, 7, 8];
         let k = 0;
         const balls = triangle((3 * t.L) / 4, t.W / 2, [1, 2, 3, 2, 1], d, (r, i, x, y) => poolBall(order[k++], x, y));
-        return [cueBall(t.L / 4, t.W / 2 - 0.08), ...balls];
+        return [cueBall(t.L / 4 - 0.02, t.W / 2 - 0.25), ...balls];
       },
     },
     scatter: {
@@ -162,7 +162,7 @@ export const LAYOUTS = {
       make: (t) => {
         redSeq = 0;
         const s = snookerSpots(t);
-        const d = 2 * t.R + 0.0002;
+        const d = 2 * t.R + 0.00001;
         const reds = triangle(s.pink[0] + 2 * t.R + 0.002, t.W / 2, [1, 2, 3, 4, 5], d, (r, i, x, y) => snookerBall('red', x, y));
         return [
           cueBall(s.baulk - 0.12, t.W / 2 + 0.16),

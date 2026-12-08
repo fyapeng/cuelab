@@ -56,12 +56,12 @@ export const TABLES = {
 /** 物理参数默认值（可在界面里调整） */
 export const DEFAULT_PHYS = {
   eight: {
-    mu_s: 0.2,
-    mu_r: 0.008, // 中八台呢比美式台快
-    mu_sp: 0.02,
-    e_ball: 0.95,
-    e_cushion: 0.85,
-    mu_cushion: 0.14,
+    mu_s: 0.21,
+    mu_r: 0.012, // 比赛级顺毛台呢（如 6811）
+    mu_sp: 0.036,
+    e_ball: 0.94,
+    e_cushion: 0.8,
+    mu_cushion: 0.15,
     throw: true,
     squirt: true,
     cueMass: 0.54,
@@ -69,11 +69,11 @@ export const DEFAULT_PHYS = {
     endMass: 0.008,
   },
   pool: {
-    mu_s: 0.2, // 球-台呢滑动摩擦系数
-    mu_r: 0.01, // 滚动阻力系数
-    mu_sp: 0.02, // 旋转（竖直轴）衰减系数
-    e_ball: 0.95, // 球-球恢复系数
-    e_cushion: 0.85, // 球-库恢复系数
+    mu_s: 0.19, // 球-台呢滑动摩擦系数（Simonis 860HR 精纺台呢）
+    mu_r: 0.011, // 滚动阻力系数
+    mu_sp: 0.032, // 旋转（竖直轴）衰减系数
+    e_ball: 0.94, // 球-球恢复系数
+    e_cushion: 0.82, // 球-库恢复系数
     mu_cushion: 0.14, // 球-库摩擦系数（Mathavan 等 2010 实测约 0.14）
     throw: true, // 是否计入球间摩擦（投掷效应）
     squirt: true, // 是否计入偏杆（squirt）
@@ -83,11 +83,11 @@ export const DEFAULT_PHYS = {
   },
   snooker: {
     mu_s: 0.2,
-    mu_r: 0.007,
-    mu_sp: 0.02,
-    e_ball: 0.95,
-    e_cushion: 0.82,
-    mu_cushion: 0.14,
+    mu_r: 0.01,
+    mu_sp: 0.036,
+    e_ball: 0.94,
+    e_cushion: 0.78,
+    mu_cushion: 0.15,
     throw: true,
     squirt: true,
     cueMass: 0.5,
