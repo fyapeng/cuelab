@@ -100,7 +100,7 @@
         <span id="powerClass">轻</span>
       </div>
       <div class="power-track" id="powerTrack" role="slider" aria-label="向下拉动球杆蓄力，松手击球" aria-valuemin="0.25" aria-valuemax="4.2" aria-valuenow="1.0" tabindex="0">
-        <div class="power-cancel-zone" id="powerCancelZone">取消区</div>
+        <div class="power-cancel-zone" id="powerCancelZone">取消</div>
         <div class="power-fill" id="powerFill"></div>
         <div class="power-knob" id="powerKnob"></div>
       </div>
@@ -134,7 +134,7 @@
     <!-- 右下角击打点母球微件 -->
     <aside class="hit-widget" aria-label="母球击打点">
       <div class="hit-main">
-        <canvas id="hitpoint" aria-label="拖动调整高低杆与左右塞"></canvas>
+        <canvas id="hitpoint" aria-label="拖动调整高低杆与左右塞" title="拖动调整高低杆与左右塞（R 为母球半径，0.50R 红虚线外易滑杆，双击回中）"></canvas>
         <div class="hit-meta">
           <div class="hit-title">
             <span>击打点</span>
@@ -207,9 +207,9 @@
             <button id="compareSave" type="button">固定当前落点为 A</button>
           </div>
           <details class="explain physics-details" id="physicsDetails">
-            <summary>展开物理数据</summary>
+            <summary id="physicsSummary">展开物理明细</summary>
             <div id="result"></div>
-            <div class="trajectory-key"><span>滑动</span><span>滚动</span></div>
+            <div class="trajectory-key"><em class="dim">母球轨迹：</em><span>滑动段</span><span>滚动段</span></div>
           </details>
         </div>
 
@@ -278,11 +278,30 @@
             <li>第一视角：左右拖动瞄准（按住 Shift 精瞄），上下拖动调整俯仰角，滚轮缩放。</li>
             <li>俯视视角：移动或点击台面瞄准；练习模式下可拖动球位，双击空白处加球，双击目标球删除。</li>
             <li>自由视角：左键旋转环视，右键或 Shift+拖动调整瞄准。</li>
+            <li>打点说明：单位 R 表示母球半径，红虚线（0.50R）为滑杆警戒线，双击母球图可快速回中。</li>
             <li>快捷键：1/2/3 切换视角，G 切换辅助线，W/A/S/D 调打点，←/→ 精瞄，Space 击球，L 打开实验室，M 静音。</li>
           </ul>
         </div>
       </div>
     </aside>
+
+    <!-- 手机竖屏时的横屏引导层 -->
+    <div class="landscape-prompt" id="landscapePrompt" role="region" aria-label="横屏体验提示">
+      <div class="landscape-card">
+        <svg class="landscape-icon" viewBox="0 0 64 44" aria-hidden="true">
+          <rect x="8" y="6" width="48" height="30" rx="6" fill="none" stroke="#a8e5bb" stroke-width="2"/>
+          <circle cx="50" cy="21" r="1.8" fill="#a8e5bb"/>
+          <circle cx="27" cy="21" r="6" fill="#f6f4ea"/>
+          <circle cx="27" cy="21" r="2.4" fill="#166b5a"/>
+        </svg>
+        <h2>请将手机横屏体验</h2>
+        <p>CueLab 采用宽屏球台视口，横置手机即可完整操控瞄准、拉杆与物理实验室。</p>
+        <div class="landscape-actions">
+          <button type="button" id="enterLandscapeBtn" class="primary" hidden>全屏横屏进入</button>
+          <button type="button" id="dismissLandscapeBtn" class="ghost">暂不旋转，继续浏览</button>
+        </div>
+      </div>
+    </div>
   </div>
 
   <dialog id="matchDialog" closedby="any" aria-labelledby="matchDialogTitle">
@@ -323,7 +342,7 @@
           <option value="defense">防守型</option>
         </select>
       </label>
-      <p class="dim small" id="styleHelp">难度决定出杆准度与路线规划深度；打法决定进攻与防守倾向。</p>
+      <p class="dim small" id="styleHelp">难度影响出杆准度与走位深度，打法决定攻防倾向。</p>
       <label class="inline" id="humanNoiseField">玩家出杆误差
         <select id="humanNoiseSel"></select>
       </label>

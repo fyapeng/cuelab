@@ -71,7 +71,7 @@ export const LAYOUTS = {
       },
     },
     rack15: {
-      name: '中八开球',
+      name: '八球开球',
       make: (t) => {
         const d = 2 * t.R + 0.00001;
         // 第三排中间为 8 号球，底排两角一花一全

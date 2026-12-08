@@ -417,7 +417,7 @@ const RULES_TEXT = {
   eight: `<ul>
     <li>开球：母球放在开球线后。至少 4 颗球碰库或有球进袋才算合法开球；开球打进 8 号球则 8 号球复位。</li>
     <li>开球后台面开放，第一颗合法打进的球决定球组（全色 1–7 / 花色 9–15）。台面开放时不能先碰 8 号球。</li>
-    <li>每杆必须先碰到本方球；碰球后必须有球进袋或有球碰库。犯规由对方获得全台自由球（中八无三连犯规判负）。</li>
+    <li>每杆必须先碰到本方球；碰球后必须有球进袋或有球碰库。犯规由对方获得全台自由球（中式八球无三连犯规判负）。</li>
     <li>本方球清完后打 8 号球需指定袋口（报袋），合法打进指定袋口获胜，进错袋、提前打进或打进时犯规判负。</li>
   </ul>`,
   pool: `<ul>
@@ -479,7 +479,10 @@ function startMatch(config = null, { keepSeries = false } = {}) {
   const { opp, style, styleB } = S.match;
   const level = opp.startsWith('cpu-') || opp.startsWith('watch-') ? opp.split('-')[1] : null;
   const lvName = level && NOISE_LEVELS[level].name;
-  const cpu = (name, styleKey) => ({ name: `${name}（${lvName} · ${AI_STYLES[styleKey].name}）`, cpu: true, level, style: styleKey });
+  const cpu = (name, styleKey) => {
+    const detail = `${lvName} · ${AI_STYLES[styleKey].name}`;
+    return { name, detail, fullName: `${name}（${detail}）`, cpu: true, level, style: styleKey };
+  };
   let players;
   if (!level) players = [{ name: '玩家 1', cpu: false }, { name: '玩家 2', cpu: false }];
   else if (opp.startsWith('watch-')) players = [cpu('电脑 A', style), cpu('电脑 B', styleB)];
@@ -629,7 +632,7 @@ function showGameOver() {
   const seriesDone = S.series.raceTo <= 1 || S.series.wins.some((w) => w >= S.series.raceTo);
   let title;
   if (g.winner < 0) title = '平局';
-  else if (g.players[g.winner].cpu) title = `${g.players[g.winner].name} ${seriesDone && S.series.raceTo > 1 ? '赢得比赛' : '赢下本局'}`;
+  else if (g.players[g.winner].cpu) title = `${g.players[g.winner].fullName ?? g.players[g.winner].name} ${seriesDone && S.series.raceTo > 1 ? '赢得比赛' : '赢下本局'}`;
   else title = g.players.every((p) => !p.cpu) ? `${g.players[g.winner].name} 获胜` : (seriesDone && S.series.raceTo > 1 ? '你赢得了整场比赛！' : '你赢了本局！');
   const seriesLine = S.series.raceTo > 1 ? `<p class="dim">总局分 ${S.series.wins[0]} : ${S.series.wins[1]}（抢 ${S.series.raceTo} 局 · 第 ${S.series.frameNo} 局）</p>` : '';
   const score = g.kind === 'snooker' ? `<p>${g.scores[0]} : ${g.scores[1]} · ${g.message}</p>${seriesLine}` : `<p>${g.message}</p>${seriesLine}`;
@@ -748,7 +751,7 @@ function renderScoreboard() {
       const m = g.clearMisses?.[k] ?? 0;
       info = `<span class="dim">单杆 ${g.turn === k ? g.brk : g.best[k]}</span>${m >= 2 ? '<span class="badge warn-badge">2 失误</span>' : ''}`;
     }
-    return `<div class="player ${g.turn === k && !g.over ? 'turn' : ''}"><span class="pname">${p.name}</span>${score}${info}</div>`;
+    return `<div class="player ${g.turn === k && !g.over ? 'turn' : ''}"><span class="pname" title="${p.fullName ?? p.name}">${p.name}</span>${p.detail ? `<small class="pmeta dim">${p.detail}</small>` : ''}${score}${info}</div>`;
   };
 
   let mid = S.series.raceTo > 1
@@ -831,7 +834,7 @@ function renderOverview() {
     hint = '等球停下，再预演下一杆。';
   } else if (!full) {
     result = '精简视图';
-    hint = '切换到顶栏「完整轨迹」即可实时查看落点与动力学数据。';
+    hint = '在顶栏切至「完整轨迹」，即可实时查看落点与物理数据。';
   } else if (p) {
     const fh = p.firstHit;
     const cue = p.balls[0];
@@ -933,7 +936,7 @@ function renderResult() {
     : `<div class="kv"><span>母球</span><b class="bad">✗ 落袋（${t.pockets[cb.pocket].name}）</b></div>`);
   const others = p.balls.filter((b, k) => k > 0 && !b.on && (!fh || k !== fh.obj));
   if (others.length) rows.push(`<div class="kv"><span>其他进袋</span><b>${others.map((b) => b.name).join('、')}</b></div>`);
-  rows.push(`<div class="kv dim"><span>全部静止</span><b>${fmt(p.duration, 1)} s · 计算 ${fmt(S.predMs, 1)} ms</b></div>`);
+  rows.push(`<div class="kv dim"><span>全部静止</span><b>${fmt(p.duration, 1)} s</b></div>`);
   const names = (i) => S.balls[i].name;
   const evs = p.events.slice(0, 12).map((e) => {
     let s;
@@ -970,7 +973,7 @@ function landingEllipse() {
 function renderMC() {
   const el = $('mcOut');
   const fh = S.pred?.firstHit;
-  if (aid() !== 'full') { el.innerHTML = '<div class="dim">切换到顶栏「完整轨迹」后即可查看进袋窗口与容错模拟。</div>'; return; }
+  if (aid() !== 'full') { el.innerHTML = '<div class="dim">在顶栏切至「完整轨迹」，即可查看进袋窗口与容错模拟。</div>'; return; }
   if (!fh) { el.innerHTML = '<div class="dim">母球没有碰到目标球，无从计算</div>'; return; }
   const out = [];
   const tgt = S.balls[fh.obj].name;
@@ -1456,6 +1459,7 @@ function toggleMute() {
 function toggleDrawer(force = null) {
   S.drawerOpen = force !== null ? force : !S.drawerOpen;
   $('labDrawer').hidden = !S.drawerOpen;
+  $('stage3d').classList.toggle('drawer-open', S.drawerOpen);
   $('labToggle').classList.toggle('on', S.drawerOpen);
   $('labToggle').setAttribute('aria-expanded', String(S.drawerOpen));
   if (S.drawerOpen && S.tab === 'tol') requestMC();
@@ -1629,7 +1633,10 @@ $('startMatch').addEventListener('click', () => {
 $('oppSel').addEventListener('change', updateMatchSetup);
 $('matchTableSel').addEventListener('change', updateMatchSetup);
 $('matchConfigBtn').addEventListener('click', () => openMatchSetup());
-$('physicsDetails').addEventListener('toggle', renderResult);
+$('physicsDetails').addEventListener('toggle', () => {
+  $('physicsSummary').textContent = $('physicsDetails').open ? '收起物理明细' : '展开物理明细';
+  renderResult();
+});
 $('tryLine').addEventListener('click', () => {
   if (predPending || !canAct() || !aimCorrection()) return;
   S.aim += (S.win.lo + S.win.hi) / 2;
@@ -1694,7 +1701,7 @@ const PARAMS = [
   ['e_ball', '球-球恢复系数', 0.01, 0, 1],
   ['e_cushion', '球-库恢复系数', 0.01, 0, 1],
   ['mu_cushion', '球-库摩擦', 0.01, 0, 1],
-  ['endMass', '杆头端质量 (kg)', 0.001, 0.001, 0.05],
+  ['endMass', '杆头端质量（kg）', 0.001, 0.001, 0.05],
   ['tipE', '杆头恢复系数', 0.01, 0, 1],
   ['throw', '计入投掷效应', null],
   ['squirt', '计入偏杆', null],
@@ -1807,6 +1814,24 @@ function fillLevelSelects() {
 }
 
 window.cuelab = { S, predict, startMatch, setMode, setTable, setCameraMode, setAidMode, shoot, cpuTurn, scene3d };
+
+const enterLandscapeBtn = $('enterLandscapeBtn');
+if (document.fullscreenEnabled && document.documentElement.requestFullscreen) {
+  enterLandscapeBtn.hidden = false;
+  enterLandscapeBtn.addEventListener('click', async () => {
+    try {
+      await document.documentElement.requestFullscreen();
+      await screen.orientation?.lock?.('landscape');
+    } catch {
+      document.body.dataset.allowPortrait = 'true';
+    }
+    resizeViewport();
+  });
+}
+$('dismissLandscapeBtn').addEventListener('click', () => {
+  document.body.dataset.allowPortrait = 'true';
+  resizeViewport();
+});
 
 fillLevelSelects();
 setTable(S.tableKey);
