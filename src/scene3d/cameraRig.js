@@ -34,8 +34,8 @@ export function createCameraRig(camera) {
 
     if (mode === 'top') {
       const halfFov = THREE.MathUtils.degToRad(camera.fov * 0.5);
-      const totalL = L + 2 * railWidth + 0.16;
-      const totalW = W + 2 * railWidth + 0.16;
+      const totalL = L + 2 * railWidth + 0.34;
+      const totalW = W + 2 * railWidth + 0.44;
       const hZ = (totalW * 0.5) / Math.tan(halfFov);
       const hX = (totalL * 0.5) / (Math.tan(halfFov) * Math.max(0.4, aspect));
       const h = Math.max(hZ, hX);

@@ -188,8 +188,8 @@ input[type="number"] { background: rgba(15, 22, 19, 0.9); border: 1px solid var(
 .scoreboard {
   display: flex;
   align-items: center;
-  gap: 12px;
-  padding: 5px 14px;
+  gap: 9px;
+  padding: 4px 12px;
   border-radius: 12px;
   background: var(--panel);
   border: 1px solid var(--line);
@@ -227,6 +227,9 @@ input[type="number"] { background: rgba(15, 22, 19, 0.9); border: 1px solid var(
   align-items: center;
   gap: 6px;
   pointer-events: none;
+}
+.hud-notices:has(.status-toast:not([hidden])) .stage-hint {
+  display: none;
 }
 
 .stage-hint {
@@ -615,7 +618,7 @@ dialog::backdrop {
   }
 }
 
-@media (max-width: 1320px) {
+@media (max-width: 1560px) {
   .scoreboard .pmeta { display: none; }
 }
 

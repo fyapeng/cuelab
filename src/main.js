@@ -777,7 +777,8 @@ function renderMatchLog() {
   const g = S.game;
   const el = $('matchLog');
   if (!g) { el.innerHTML = ''; return; }
-  $('matchTurn').textContent = g.over ? '本局结束' : `轮到${g.players[g.turn].name}`;
+  const cur = g.players[g.turn];
+  $('matchTurn').textContent = g.over ? '本局结束' : `轮到${cur.fullName ?? cur.name}`;
   $('matchTarget').textContent = g.over ? g.message : `目标：${onDescription(g, S.balls)}${g.ballInHand && !isCpuTurn() ? ' · 可拖动母球' : ''}`;
   el.innerHTML = '<div class="sub">击球记录</div>' + (g.log.length
     ? '<ol class="log">' + g.log.map((l, i) => `<li><b>${i + 1}. ${g.players[l.player].name}</b>${l.msg}</li>`).join('') + '</ol>'
